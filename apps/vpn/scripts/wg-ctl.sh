@@ -12,6 +12,12 @@ PID_FILE="$STATE_DIR/${IFACE}.pid"
 LOG_FILE="$STATE_DIR/${IFACE}.log"
 RESOLV_BACKUP="$STATE_DIR/resolv.conf.pre-wg"
 ADDED_ROUTES="$STATE_DIR/${IFACE}.routes"
+TRACE_FILE="$STATE_DIR/${IFACE}.trace"
+
+# One line per step, so "Show log" in the app tells where a start stopped.
+step() {
+    printf "%s %s\n" "$(date +%H:%M:%S 2>/dev/null)" "$*" >> "$TRACE_FILE" 2>/dev/null || true
+}
 
 ensure_tun() {
     if [ ! -e /dev/net/tun ]; then
@@ -69,6 +75,7 @@ stage_bin() {
 }
 
 fail_up() {
+    step "FAILED: $1"
     echo "$1" >&2
     if [ -s "$LOG_FILE" ]; then
         echo "--- wireguard-go log ---" >&2
@@ -84,15 +91,21 @@ bring_up() {
     mkdir -p "$STATE_DIR"
     chmod 0700 "$STATE_DIR"
 
+    : > "$TRACE_FILE"
+    step "start $IFACE"
+
     if is_running; then
+        step "already running"
         echo "UP"
         exit 0
     fi
 
+    step "copying binaries"
     WG_GO=$(stage_bin "$WG_BIN")
     WG_CONF_BIN=$(stage_bin "$(dirname "$WG_BIN")/wgconf-arm")
 
-    ensure_tun
+    step "checking /dev/net/tun"
+    ensure_tun || fail_up "No /dev/net/tun and it could not be created"
 
     addresses=""
     mtu="1420"
@@ -128,6 +141,7 @@ bring_up() {
     ip link del "$IFACE" 2>/dev/null || true
     rm -f "/var/run/wireguard/${IFACE}.sock"
 
+    step "launching wireguard-go"
     # Launch userspace wireguard-go (-f keeps foreground so PID tracks daemon)
     WG_I_PREFER_BUGGY_USERSPACE_TO_POLISHED_KMOD=1 "$WG_GO" -f "$IFACE" >"$LOG_FILE" 2>&1 </dev/null &
     wg_pid=$!
@@ -146,6 +160,7 @@ bring_up() {
     ip link show "$IFACE" >/dev/null 2>&1 || fail_up "Interface $IFACE failed to appear"
     [ -S "/var/run/wireguard/${IFACE}.sock" ] || fail_up "wireguard-go control socket did not appear"
 
+    step "applying keys and peers (resolves the server name)"
     # Keys, peers, endpoint, allowed IPs
     conf_err_file="$STATE_DIR/${IFACE}.conferr"
     endpoint_ips=$("$WG_CONF_BIN" "$IFACE" "$CONF_PATH" 2>"$conf_err_file") || {
@@ -160,6 +175,8 @@ bring_up() {
     default_gw=$(printf "%s" "$default_line" | awk '{for (i = 1; i < NF; i++) if ($i == "via") {print $(i + 1); exit}}')
     default_dev=$(printf "%s" "$default_line" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
 
+    step "config applied; server: $(echo $endpoint_ips)"
+    step "adding addresses: $addresses"
     # Assign IP addresses
     if [ -n "$addresses" ]; then
         old_ifs="$IFS"
@@ -182,6 +199,7 @@ bring_up() {
 
     # Add routes for AllowedIPs (split 0.0.0.0/0 into 0.0.0.0/1 + 128.0.0.0/1 to avoid clobbering default route)
     : > "$ADDED_ROUTES"
+    step "adding routes (default: ${default_line:-none})"
 
     # Keep the encrypted traffic to each endpoint on the real network, or it
     # would be routed back into the tunnel.
@@ -215,7 +233,9 @@ bring_up() {
         IFS="$old_ifs"
     fi
 
-    apply_dns "$dns_list"
+    step "setting DNS: ${dns_list:-unchanged}"
+    apply_dns "$dns_list" || step "could not write /etc/resolv.conf (DNS unchanged)"
+    step "up"
     echo "UP"
 }
 

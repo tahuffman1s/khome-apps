@@ -64,6 +64,46 @@ local function run_privileged(cmd_str)
     return false, out:match("^%s*(.-)%s*$")
 end
 
+local function privileged_cmd(cmd_str)
+    if is_pocketbook() then
+        if not has_pb_su() then
+            return nil, "Root helper /mnt/secure/su not found"
+        end
+        return "/mnt/secure/su /bin/sh -c " .. shell_quote(cmd_str)
+    end
+    return "/bin/sh -c " .. shell_quote(cmd_str)
+end
+
+-- Run a slow command in the background and call on_done(ok, output) when it ends, or
+-- after timeout_s. khome stays responsive meanwhile, and the result doesn't depend on
+-- the pipe closing (wireguard-go keeps running after the script exits).
+local function run_privileged_async(cmd_str, timeout_s, on_done)
+    local full_cmd, err = privileged_cmd(cmd_str)
+    if not full_cmd then
+        on_done(false, err)
+        return
+    end
+    local UIManager = require("ui/uimanager")
+    local ok_c, C = pcall(require, "khome_common")
+    if not (ok_c and C and C.runQuiet) then
+        local ok, out = run_privileged(cmd_str)
+        on_done(ok, out)
+        return
+    end
+    local finished = false
+    local function finish(ok, out)
+        if finished then return end
+        finished = true
+        on_done(ok, out)
+    end
+    C.runQuiet(full_cmd, function(code, output)
+        finish(code == 0, (output or ""):match("^%s*(.-)%s*$"))
+    end)
+    UIManager:scheduleIn(timeout_s, function()
+        finish(false, "It took longer than " .. timeout_s .. " seconds.")
+    end)
+end
+
 local function wg_binary_path(ctx)
     return ctx.dir .. "/bin/wireguard-go-arm"
 end
@@ -116,10 +156,9 @@ local function get_tunnel_status(ctx)
     return false
 end
 
-local function set_tunnel_state(ctx, enable)
+local function tunnel_cmd(ctx, action)
     local iface = ctx.setting("iface") or "wg0"
-    local action = enable and "up" or "down"
-    local cmd = string.format(
+    return string.format(
         "/bin/sh %s %s %s %s %s %s",
         shell_quote(script_path(ctx)),
         shell_quote(action),
@@ -128,7 +167,18 @@ local function set_tunnel_state(ctx, enable)
         shell_quote(private_dir()),
         shell_quote(iface)
     )
-    return run_privileged(cmd)
+end
+
+local function set_tunnel_state(ctx, enable, on_done)
+    run_privileged_async(tunnel_cmd(ctx, enable and "up" or "down"), enable and 90 or 30, on_done)
+end
+
+local function trace_path(ctx)
+    return private_dir() .. "/vpn_state/" .. (ctx.setting("iface") or "wg0") .. ".trace"
+end
+
+local function log_path(ctx)
+    return private_dir() .. "/vpn_state/" .. (ctx.setting("iface") or "wg0") .. ".log"
 end
 
 function M.available(ctx)
@@ -199,18 +249,38 @@ function M.open(ctx)
         end
 
         local busy = Kit.busy(enable and _("Starting the VPN…") or _("Stopping the VPN…"))
-        local ok, out = set_tunnel_state(ctx, enable)
-        if busy and busy.close then busy:close() end
+        set_tunnel_state(ctx, enable, function(ok, out)
+            if busy and busy.close then busy:close() end
+            if not ok then
+                if enable then
+                    -- Don't leave half a tunnel behind (routes, DNS) after a failure or timeout.
+                    set_tunnel_state(ctx, false, function() refresh() end)
+                end
+                Kit.error(
+                    (enable and _("The VPN did not start: ") or _("The VPN did not stop: ")) .. tostring(out),
+                    _("Tap Show log for the details, and check Wi-Fi and the server address.")
+                )
+            else
+                ctx.saveSetting("tunnel_enabled", enable)
+            end
+            refresh()
+        end)
+    end
 
-        if not ok then
-            Kit.error(
-                (enable and _("The VPN did not start: ") or _("The VPN did not stop: ")) .. tostring(out),
-                _("Check Wi-Fi, the server address in your configuration, and that this device supports TUN.")
-            )
+    local function show_log()
+        local text = ""
+        local ok, out = run_privileged(
+            "echo '--- steps ---'; cat " .. shell_quote(trace_path(ctx)) .. " 2>/dev/null; " ..
+            "echo; echo '--- wireguard-go ---'; tail -n 40 " .. shell_quote(log_path(ctx)) .. " 2>/dev/null"
+        )
+        text = out or ""
+        if text == "" then text = _("Nothing logged yet.") end
+        local ok_c, C = pcall(require, "khome_common")
+        if ok_c and C and C.showText then
+            C.showText(_("VPN log"), text)
         else
-            ctx.saveSetting("tunnel_enabled", enable)
+            Kit.message(text)
         end
-        refresh()
     end
 
     local function import_from(path)
@@ -319,6 +389,14 @@ function M.open(ctx)
                 end,
             })
 
+            table.insert(rows, Kit.sectionHeader(_("Problems")))
+            table.insert(rows, Kit.row{
+                title = _("Show log"),
+                subtitle = _("What happened the last time the VPN started."),
+                chevron = true,
+                on_tap = show_log,
+            })
+
             if configured then
                 table.insert(rows, Kit.row{
                     title = _("Remove configuration"),
@@ -328,11 +406,12 @@ function M.open(ctx)
                             text = _("Turn the VPN off and delete its configuration?"),
                             ok_text = _("Remove"),
                             on_ok = function()
-                                set_tunnel_state(ctx, false)
-                                ctx.saveSetting("wg_config", "")
-                                ctx.saveSetting("tunnel_enabled", false)
-                                run_privileged("rm -f " .. shell_quote(private_conf_path()))
-                                refresh()
+                                set_tunnel_state(ctx, false, function()
+                                    ctx.saveSetting("wg_config", "")
+                                    ctx.saveSetting("tunnel_enabled", false)
+                                    run_privileged("rm -f " .. shell_quote(private_conf_path()))
+                                    refresh()
+                                end)
                             end,
                         }
                     end,
