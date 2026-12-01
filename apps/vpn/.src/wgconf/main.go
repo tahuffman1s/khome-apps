@@ -5,6 +5,10 @@
 // is checked so a rejected config is reported instead of silently ignored.
 // On success it prints each peer's resolved endpoint IP, one per line.
 //
+// `wgconf get <iface>` prints the tunnel's live state instead, one key=value
+// per line: handshake_age (seconds since the last handshake, -1 if none yet),
+// rx_bytes, tx_bytes and endpoint.
+//
 // Build (from this directory):
 //
 //	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go build -trimpath -ldflags="-s -w" -o ../../bin/wgconf-arm .
@@ -174,9 +178,73 @@ func buildRequest(path string) (string, error) {
 	return b.String(), nil
 }
 
+func dial(ifaceName string) net.Conn {
+	sock := "/var/run/wireguard/" + ifaceName + ".sock"
+	conn, err := net.DialTimeout("unix", sock, 5*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "connect", sock+":", err)
+		os.Exit(1)
+	}
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	return conn
+}
+
+func get(ifaceName string) {
+	conn := dial(ifaceName)
+	defer conn.Close()
+	if _, err := conn.Write([]byte("get=1\n\n")); err != nil {
+		fmt.Fprintln(os.Stderr, "write:", err)
+		os.Exit(1)
+	}
+	var newest int64
+	var rx, tx int64
+	endpoint := ""
+	sc := bufio.NewScanner(conn)
+	for sc.Scan() {
+		k, v, _ := strings.Cut(sc.Text(), "=")
+		switch k {
+		case "last_handshake_time_sec":
+			var n int64
+			fmt.Sscan(v, &n)
+			if n > newest {
+				newest = n
+			}
+		case "rx_bytes":
+			var n int64
+			fmt.Sscan(v, &n)
+			rx += n
+		case "tx_bytes":
+			var n int64
+			fmt.Sscan(v, &n)
+			tx += n
+		case "endpoint":
+			if endpoint == "" {
+				endpoint = v
+			}
+		case "errno":
+			if v != "0" {
+				fmt.Fprintln(os.Stderr, "wireguard-go error:", v)
+				os.Exit(1)
+			}
+			age := int64(-1)
+			if newest > 0 {
+				age = time.Now().Unix() - newest
+			}
+			fmt.Printf("handshake_age=%d\nrx_bytes=%d\ntx_bytes=%d\nendpoint=%s\n", age, rx, tx, endpoint)
+			return
+		}
+	}
+	fmt.Fprintln(os.Stderr, "no reply from wireguard-go")
+	os.Exit(1)
+}
+
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "get" {
+		get(os.Args[2])
+		return
+	}
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: wgconf <iface> <config.conf>")
+		fmt.Fprintln(os.Stderr, "usage: wgconf <iface> <config.conf> | wgconf get <iface>")
 		os.Exit(2)
 	}
 	ifaceName, confPath := os.Args[1], os.Args[2]
@@ -187,14 +255,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	sock := "/var/run/wireguard/" + ifaceName + ".sock"
-	conn, err := net.DialTimeout("unix", sock, 5*time.Second)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "connect", sock+":", err)
-		os.Exit(1)
-	}
+	conn := dial(ifaceName)
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	if _, err := conn.Write([]byte(req)); err != nil {
 		fmt.Fprintln(os.Stderr, "write:", err)

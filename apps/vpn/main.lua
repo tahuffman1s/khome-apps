@@ -139,34 +139,31 @@ local function write_private_conf(content)
     return run_privileged(cmd)
 end
 
-local function get_tunnel_status(ctx)
-    local iface = ctx.setting("iface") or "wg0"
-    local cmd = string.format(
-        "/bin/sh %s status %s %s %s %s",
-        shell_quote(script_path(ctx)),
-        shell_quote(wg_binary_path(ctx)),
-        shell_quote(private_conf_path()),
-        shell_quote(private_dir()),
-        shell_quote(iface)
-    )
-    local ok, out = run_privileged(cmd)
-    if ok and out == "UP" then
-        return true
-    end
-    return false
+local function killswitch_on(ctx)
+    return ctx.setting("killswitch") ~= false
 end
 
 local function tunnel_cmd(ctx, action)
     local iface = ctx.setting("iface") or "wg0"
     return string.format(
-        "/bin/sh %s %s %s %s %s %s",
+        "/bin/sh %s %s %s %s %s %s %s",
         shell_quote(script_path(ctx)),
         shell_quote(action),
         shell_quote(wg_binary_path(ctx)),
         shell_quote(private_conf_path()),
         shell_quote(private_dir()),
-        shell_quote(iface)
+        shell_quote(iface),
+        killswitch_on(ctx) and "1" or "0"
     )
+end
+
+-- "UP", "RECONNECTING" (the watchdog is restarting it) or "DOWN".
+local function get_tunnel_status(ctx)
+    local ok, out = run_privileged(tunnel_cmd(ctx, "status"))
+    if ok and (out == "UP" or out == "RECONNECTING") then
+        return out
+    end
+    return "DOWN"
 end
 
 local function set_tunnel_state(ctx, enable, on_done)
@@ -214,15 +211,100 @@ function M.open(ctx)
     local parser = ctx.require("config_parser")
 
     local page
-    local active = get_tunnel_status(ctx)
+    local state = get_tunnel_status(ctx)
+    local active = state ~= "DOWN"
 
     local function iface()
         return ctx.setting("iface") or "wg0"
     end
 
     local function refresh()
-        active = get_tunnel_status(ctx)
+        state = get_tunnel_status(ctx)
+        active = state ~= "DOWN"
         if page then page:update() end
+    end
+
+    local function set_killswitch(on)
+        ctx.saveSetting("killswitch", on)
+        if not active then
+            refresh()
+            return
+        end
+        run_privileged_async(tunnel_cmd(ctx, "ks"), 20, function(ok, out)
+            if not ok then
+                Kit.error(_("The kill switch could not be changed: ") .. tostring(out), _("Turn the VPN off and on again."))
+            end
+            refresh()
+        end)
+    end
+
+    -- Parse `wg-ctl.sh check` and say in plain words whether traffic is protected.
+    local function check_vpn()
+        local busy = Kit.busy(_("Checking the VPN…"))
+        run_privileged_async(tunnel_cmd(ctx, "check"), 30, function(ok, out)
+            if busy and busy.close then busy:close() end
+            local r = {}
+            for k, v in tostring(out or ""):gmatch("([%w_]+)=([^\n]*)") do r[k] = v end
+            if not r.state then
+                Kit.error(_("The check did not run: ") .. tostring(out), _("Tap Show log for the details."))
+                return
+            end
+            local age = tonumber(r.handshake_age or "")
+            local lines = {}
+            local problems = {}
+            local function add(line) table.insert(lines, line) end
+
+            if r.state == "UP" then
+                add(_("Tunnel: running"))
+            elseif r.state == "RECONNECTING" then
+                add(_("Tunnel: down, reconnecting"))
+                table.insert(problems, _("the tunnel is down"))
+            else
+                add(_("Tunnel: off"))
+            end
+            if r.state ~= "DOWN" then
+                if age and age >= 0 then
+                    add(string.format(_("Last contact with the VPN server: %d seconds ago"), age))
+                    if age > 180 then table.insert(problems, _("no contact with the VPN server for over 3 minutes")) end
+                elseif r.state == "UP" then
+                    add(_("Last contact with the VPN server: never"))
+                    table.insert(problems, _("the VPN server has not answered"))
+                end
+                if r.rx_bytes then
+                    add(string.format(_("Through the VPN: %s KB received, %s KB sent"),
+                        math.floor((tonumber(r.rx_bytes) or 0) / 1024), math.floor((tonumber(r.tx_bytes) or 0) / 1024)))
+                end
+                if r.tunnel_routes == "yes" then
+                    add(_("Internet traffic: sent through the VPN"))
+                elseif r.state == "UP" then
+                    add(_("Internet traffic: not all of it goes through the VPN"))
+                end
+            end
+            add(r.killswitch == "on" and _("Kill switch: on (internet is blocked if the VPN drops)")
+                or _("Kill switch: off"))
+            add(_("DNS servers: ") .. (r.dns ~= "" and r.dns or _("none")))
+            add(_("DNS seen from the internet as: ") .. (r.dns_seen_as or _("unknown")))
+
+            local verdict
+            if r.state == "DOWN" then
+                verdict = _("The VPN is off: traffic goes out directly, as usual.")
+            elseif #problems == 0 and r.tunnel_routes == "yes" then
+                verdict = _("Protected: internet traffic goes through the VPN.")
+            elseif r.killswitch == "on" then
+                verdict = _("Not connected, but the kill switch is blocking the internet: nothing leaks (") ..
+                    table.concat(problems, "; ") .. ")."
+            else
+                verdict = _("Not protected: ") .. table.concat(problems, "; ") .. "."
+            end
+            local text = verdict .. "\n\n" .. table.concat(lines, "\n")
+            local ok_c, C = pcall(require, "khome_common")
+            if ok_c and C and C.showText then
+                C.showText(_("VPN check"), text)
+            else
+                Kit.message(text)
+            end
+            refresh()
+        end)
     end
 
     local function set_tunnel(enable)
@@ -342,11 +424,30 @@ function M.open(ctx)
             table.insert(rows, Kit.sectionHeader(_("Tunnel")))
             table.insert(rows, Kit.toggleRow{
                 title = _("VPN"),
-                subtitle = active and _("Connected") or _("Not connected"),
+                subtitle = (state == "UP" and _("Connected"))
+                    or (state == "RECONNECTING" and (killswitch_on(ctx)
+                        and _("Connection lost: reconnecting. Internet is blocked until it is back.")
+                        or _("Connection lost: reconnecting. Traffic is NOT protected meanwhile.")))
+                    or _("Not connected"),
                 checked_func = function() return active end,
                 on_change = function(checked)
                     set_tunnel(checked)
                 end,
+            })
+
+            table.insert(rows, Kit.toggleRow{
+                title = _("Kill switch"),
+                subtitle = _("Block the internet if the VPN drops, so nothing goes out unprotected. The local network stays reachable."),
+                checked_func = function() return killswitch_on(ctx) end,
+                on_change = function(checked)
+                    set_killswitch(checked)
+                end,
+            })
+            table.insert(rows, Kit.row{
+                title = _("Check VPN"),
+                subtitle = _("Shows whether internet traffic really goes through the VPN."),
+                chevron = true,
+                on_tap = check_vpn,
             })
 
             table.insert(rows, Kit.sectionHeader(_("Configuration")))
