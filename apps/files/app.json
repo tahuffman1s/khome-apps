@@ -1,0 +1,10 @@
+{
+  "id": "files",
+  "name": "Files",
+  "version": "1.0.0",
+  "description": "Look through the device's storage, and copy, move, rename or delete files and folders.",
+  "author": "khome",
+  "icon": "icon.svg",
+  "devices": ["kindle", "pocketbook"],
+  "min_khome": "0.2.0"
+}
