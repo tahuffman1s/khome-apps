@@ -27,12 +27,56 @@ ensure_tun() {
     fi
 }
 
+# BusyBox on PocketBook (and some Kindles) has no `ip` and no fractional sleep:
+# stick to ifconfig/route, /sys and /proc.
+
+nap() {
+    usleep 100000 2>/dev/null || sleep 1
+}
+
+# Alive and not a zombie (an exited child stays in /proc until it is reaped).
+pid_alive() {
+    [ -n "$1" ] && [ -r "/proc/$1/stat" ] || return 1
+    state=$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1)
+    [ -n "$state" ] && [ "$state" != "Z" ]
+}
+
+iface_exists() {
+    [ -e "/sys/class/net/$IFACE" ]
+}
+
+# 24 -> 255.255.255.0
+cidr_mask() {
+    bits="$1"
+    mask=""
+    for _octet in 1 2 3 4; do
+        if [ "$bits" -ge 8 ]; then
+            part=255
+            bits=$((bits - 8))
+        elif [ "$bits" -gt 0 ]; then
+            part=$((256 - (1 << (8 - bits))))
+            bits=0
+        else
+            part=0
+        fi
+        mask="${mask:+$mask.}$part"
+    done
+    printf "%s" "$mask"
+}
+
+# route add <args>, remembering <args> so bring_down can delete it again.
+add_route() {
+    if route add "$@" 2>/dev/null; then
+        printf "%s\n" "$*" >> "$ADDED_ROUTES"
+    else
+        step "could not add route: $*"
+    fi
+}
+
 is_running() {
     if [ -f "$PID_FILE" ]; then
         pid=$(cat "$PID_FILE" 2>/dev/null || true)
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            return 0
-        fi
+        pid_alive "$pid" && return 0
     fi
     return 1
 }
@@ -41,7 +85,7 @@ apply_dns() {
     dns_csv="$1"
     [ -z "$dns_csv" ] && return 0
     if [ -f /etc/resolv.conf ] && [ ! -f "$RESOLV_BACKUP" ]; then
-        cp /etc/resolv.conf "$RESOLV_BACKUP" 2>/dev/null || true
+        cat /etc/resolv.conf > "$RESOLV_BACKUP" 2>/dev/null || return 1
     fi
     : > /etc/resolv.conf
     old_ifs="$IFS"
@@ -55,8 +99,13 @@ apply_dns() {
 
 restore_dns() {
     if [ -f "$RESOLV_BACKUP" ]; then
-        cp "$RESOLV_BACKUP" /etc/resolv.conf 2>/dev/null || true
-        rm -f "$RESOLV_BACKUP"
+        # cat, not cp: BusyBox cp won't write through a symlink, and
+        # /etc/resolv.conf is one on PocketBook. Keep the backup if it fails.
+        if cat "$RESOLV_BACKUP" > /etc/resolv.conf 2>/dev/null; then
+            rm -f "$RESOLV_BACKUP"
+        else
+            step "could not restore /etc/resolv.conf from $RESOLV_BACKUP"
+        fi
     fi
 }
 
@@ -138,7 +187,6 @@ bring_up() {
     done < "$CONF_PATH"
 
     # Clear leftovers from a crashed run.
-    ip link del "$IFACE" 2>/dev/null || true
     rm -f "/var/run/wireguard/${IFACE}.sock"
 
     step "launching wireguard-go"
@@ -150,14 +198,14 @@ bring_up() {
     # Wait for the interface and the UAPI socket
     i=0
     while [ "$i" -lt 50 ]; do
-        if ip link show "$IFACE" >/dev/null 2>&1 && [ -S "/var/run/wireguard/${IFACE}.sock" ]; then
+        if iface_exists && [ -S "/var/run/wireguard/${IFACE}.sock" ]; then
             break
         fi
-        kill -0 "$wg_pid" 2>/dev/null || fail_up "wireguard-go exited during startup (is TUN supported by this kernel?)"
+        pid_alive "$wg_pid" || fail_up "wireguard-go exited during startup (is TUN supported by this kernel?)"
         i=$((i + 1))
-        sleep 0.1 2>/dev/null || sleep 1
+        nap
     done
-    ip link show "$IFACE" >/dev/null 2>&1 || fail_up "Interface $IFACE failed to appear"
+    iface_exists || fail_up "Interface $IFACE failed to appear"
     [ -S "/var/run/wireguard/${IFACE}.sock" ] || fail_up "wireguard-go control socket did not appear"
 
     step "applying keys and peers (resolves the server name)"
@@ -171,31 +219,33 @@ bring_up() {
     rm -f "$conf_err_file"
 
     # Remember the current default route before we add tunnel routes
-    default_line=$(ip route show default 2>/dev/null | head -n 1)
-    default_gw=$(printf "%s" "$default_line" | awk '{for (i = 1; i < NF; i++) if ($i == "via") {print $(i + 1); exit}}')
-    default_dev=$(printf "%s" "$default_line" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+    default_line=$(route -n 2>/dev/null | awk '$1 == "0.0.0.0" && $3 == "0.0.0.0" {print; exit}')
+    default_gw=$(printf "%s" "$default_line" | awk '{print $2}')
+    default_dev=$(printf "%s" "$default_line" | awk '{print $8}')
+    [ "$default_gw" = "0.0.0.0" ] && default_gw=""
 
     step "config applied; server: $(echo $endpoint_ips)"
     step "adding addresses: $addresses"
-    # Assign IP addresses
-    if [ -n "$addresses" ]; then
-        old_ifs="$IFS"
-        IFS=','
-        for addr in $addresses; do
-            addr_clean=$(printf "%s" "$addr" | tr -d ' ')
-            [ -z "$addr_clean" ] && continue
-            case "$addr_clean" in
-                */*) ;;
-                *:*) addr_clean="$addr_clean/128" ;;
-                *) addr_clean="$addr_clean/32" ;;
-            esac
-            ip addr add "$addr_clean" dev "$IFACE" 2>/dev/null || true
-        done
-        IFS="$old_ifs"
-    fi
-
-    ip link set dev "$IFACE" mtu "$mtu" || fail_up "Could not set MTU $mtu on $IFACE"
-    ip link set dev "$IFACE" up || fail_up "Could not bring $IFACE up"
+    # Assign the IPv4 address (ifconfig takes one per interface; IPv6 is skipped)
+    v4_addr=""
+    old_ifs="$IFS"
+    IFS=','
+    for addr in $addresses; do
+        addr_clean=$(printf "%s" "$addr" | tr -d ' ')
+        case "$addr_clean" in
+            ""|*:*) continue ;;
+        esac
+        v4_addr="$addr_clean"
+        break
+    done
+    IFS="$old_ifs"
+    [ -n "$v4_addr" ] || fail_up "No IPv4 Address in [Interface]"
+    case "$v4_addr" in
+        */*) v4_ip="${v4_addr%/*}"; v4_bits="${v4_addr#*/}" ;;
+        *) v4_ip="$v4_addr"; v4_bits=32 ;;
+    esac
+    ifconfig "$IFACE" "$v4_ip" netmask "$(cidr_mask "$v4_bits")" mtu "$mtu" up \
+        || fail_up "Could not set address $v4_addr on $IFACE"
 
     # Add routes for AllowedIPs (split 0.0.0.0/0 into 0.0.0.0/1 + 128.0.0.0/1 to avoid clobbering default route)
     : > "$ADDED_ROUTES"
@@ -207,9 +257,9 @@ bring_up() {
         for ep_ip in $endpoint_ips; do
             case "$ep_ip" in *:*) continue ;; esac
             if [ -n "$default_gw" ]; then
-                ip route add "$ep_ip/32" via "$default_gw" dev "$default_dev" 2>/dev/null && printf "%s/32 dev %s\n" "$ep_ip" "$default_dev" >> "$ADDED_ROUTES" || true
+                add_route -host "$ep_ip" gw "$default_gw" dev "$default_dev"
             else
-                ip route add "$ep_ip/32" dev "$default_dev" 2>/dev/null && printf "%s/32 dev %s\n" "$ep_ip" "$default_dev" >> "$ADDED_ROUTES" || true
+                add_route -host "$ep_ip" dev "$default_dev"
             fi
         done
     fi
@@ -223,11 +273,17 @@ bring_up() {
             case "$cidr_clean" in
                 *:*) continue ;;  # IPv6 routes skipped: e-readers rarely have IPv6
             esac
-            if [ "$cidr_clean" = "0.0.0.0/0" ]; then
-                ip route add 0.0.0.0/1 dev "$IFACE" 2>/dev/null && printf "0.0.0.0/1 dev %s\n" "$IFACE" >> "$ADDED_ROUTES" || true
-                ip route add 128.0.0.0/1 dev "$IFACE" 2>/dev/null && printf "128.0.0.0/1 dev %s\n" "$IFACE" >> "$ADDED_ROUTES" || true
+            case "$cidr_clean" in
+                */*) net="${cidr_clean%/*}"; bits="${cidr_clean#*/}" ;;
+                *) net="$cidr_clean"; bits=32 ;;
+            esac
+            if [ "$bits" = "0" ]; then
+                add_route -net 0.0.0.0 netmask 128.0.0.0 dev "$IFACE"
+                add_route -net 128.0.0.0 netmask 128.0.0.0 dev "$IFACE"
+            elif [ "$bits" = "32" ]; then
+                add_route -host "$net" dev "$IFACE"
             else
-                ip route add "$cidr_clean" dev "$IFACE" 2>/dev/null && printf "%s dev %s\n" "$cidr_clean" "$IFACE" >> "$ADDED_ROUTES" || true
+                add_route -net "$net" netmask "$(cidr_mask "$bits")" dev "$IFACE"
             fi
         done
         IFS="$old_ifs"
@@ -242,8 +298,8 @@ bring_up() {
 bring_down() {
     if [ -f "$ADDED_ROUTES" ]; then
         while IFS= read -r r || [ -n "$r" ]; do
-            # Each line is "<cidr> dev <ifname>"; unquoted so it splits into args
-            [ -n "$r" ] && ip route del $r 2>/dev/null || true
+            # Each line holds the `route add` arguments; unquoted so it splits into args
+            [ -n "$r" ] && route del $r 2>/dev/null || true
         done < "$ADDED_ROUTES"
         rm -f "$ADDED_ROUTES"
     fi
@@ -254,18 +310,18 @@ bring_down() {
         pid=$(cat "$PID_FILE" 2>/dev/null || true)
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
-            sleep 0.2
-            kill -9 "$pid" 2>/dev/null || true
+            nap
+            pid_alive "$pid" && kill -9 "$pid" 2>/dev/null || true
         fi
         rm -f "$PID_FILE"
     fi
 
-    ip link del "$IFACE" 2>/dev/null || true
+    # wireguard-go removes its TUN interface when it exits.
     echo "DOWN"
 }
 
 status() {
-    if is_running && ip link show "$IFACE" >/dev/null 2>&1; then
+    if is_running && iface_exists; then
         echo "UP"
     else
         echo "DOWN"
