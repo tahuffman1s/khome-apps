@@ -21,26 +21,6 @@ ensure_tun() {
     fi
 }
 
-resolve_host() {
-    host="$1"
-    case "$host" in
-        *[!0-9.]*)
-            if command -v getent >/dev/null 2>&1; then
-                ip_addr=$(getent ahosts "$host" 2>/dev/null | awk '/STREAM/ {print $1; exit}')
-                [ -n "$ip_addr" ] && { printf "%s" "$ip_addr"; return 0; }
-            fi
-            if command -v nslookup >/dev/null 2>&1; then
-                ip_addr=$(nslookup "$host" 2>/dev/null | awk '/^Address [0-9]*:/ {print $NF}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
-                [ -n "$ip_addr" ] && { printf "%s" "$ip_addr"; return 0; }
-            fi
-            printf "%s" "$host"
-            ;;
-        *)
-            printf "%s" "$host"
-            ;;
-    esac
-}
-
 is_running() {
     if [ -f "$PID_FILE" ]; then
         pid=$(cat "$PID_FILE" 2>/dev/null || true)
@@ -74,30 +54,50 @@ restore_dns() {
     fi
 }
 
+# Zip installs drop the exec bit and the app folder may be on FAT, so copy the
+# binaries into private storage and run them from there.
+stage_bin() {
+    src="$1"
+    dst="$STATE_DIR/bin/$(basename "$src")"
+    [ -f "$src" ] || { echo "Missing binary: $src" >&2; exit 1; }
+    mkdir -p "$STATE_DIR/bin"
+    if ! cmp -s "$src" "$dst" 2>/dev/null; then
+        cp "$src" "$dst.tmp" && mv "$dst.tmp" "$dst"
+    fi
+    chmod 0755 "$dst"
+    printf "%s" "$dst"
+}
+
+fail_up() {
+    echo "$1" >&2
+    if [ -s "$LOG_FILE" ]; then
+        echo "--- wireguard-go log ---" >&2
+        tail -n 15 "$LOG_FILE" >&2
+    fi
+    bring_down >/dev/null 2>&1 || true
+    exit 1
+}
+
 bring_up() {
-    [ -x "$WG_BIN" ] || { echo "Missing executable wireguard-go: $WG_BIN" >&2; exit 1; }
     [ -f "$CONF_PATH" ] || { echo "Missing config file: $CONF_PATH" >&2; exit 1; }
 
     mkdir -p "$STATE_DIR"
     chmod 0700 "$STATE_DIR"
 
     if is_running; then
-        echo "Tunnel $IFACE is already running"
+        echo "UP"
         exit 0
     fi
 
+    WG_GO=$(stage_bin "$WG_BIN")
+    WG_CONF_BIN=$(stage_bin "$(dirname "$WG_BIN")/wgconf-arm")
+
     ensure_tun
 
-    priv_key=""
-    listen_port=""
     addresses=""
     mtu="1420"
     dns_list=""
-    peer_pub=""
-    peer_psk=""
-    peer_endpoint=""
-    peer_allowed=""
-    peer_keepalive=""
+    all_allowed=""
 
     section=""
     while IFS= read -r raw_line || [ -n "$raw_line" ]; do
@@ -113,103 +113,52 @@ bring_up() {
 
         if [ "$section" = "interface" ]; then
             case "$key" in
-                PrivateKey) priv_key="$val" ;;
-                ListenPort) listen_port="$val" ;;
-                Address) addresses="$val" ;;
+                Address) addresses="${addresses:+$addresses,}$val" ;;
                 MTU) mtu="$val" ;;
-                DNS) dns_list="$val" ;;
+                DNS) dns_list="${dns_list:+$dns_list,}$val" ;;
             esac
         elif [ "$section" = "peer" ]; then
             case "$key" in
-                PublicKey) peer_pub="$val" ;;
-                PresharedKey) peer_psk="$val" ;;
-                Endpoint) peer_endpoint="$val" ;;
-                AllowedIPs) peer_allowed="$val" ;;
-                PersistentKeepalive) peer_keepalive="$val" ;;
+                AllowedIPs) all_allowed="${all_allowed:+$all_allowed,}$val" ;;
             esac
         fi
     done < "$CONF_PATH"
 
-    [ -n "$priv_key" ] || { echo "PrivateKey missing in config" >&2; exit 1; }
-    [ -n "$peer_pub" ] || { echo "PublicKey missing in config" >&2; exit 1; }
+    # Clear leftovers from a crashed run.
+    ip link del "$IFACE" 2>/dev/null || true
+    rm -f "/var/run/wireguard/${IFACE}.sock"
 
     # Launch userspace wireguard-go (-f keeps foreground so PID tracks daemon)
-    "$WG_BIN" -f "$IFACE" >"$LOG_FILE" 2>&1 &
+    WG_I_PREFER_BUGGY_USERSPACE_TO_POLISHED_KMOD=1 "$WG_GO" -f "$IFACE" >"$LOG_FILE" 2>&1 </dev/null &
     wg_pid=$!
     printf "%s\n" "$wg_pid" > "$PID_FILE"
 
-    # Wait briefly for interface creation
+    # Wait for the interface and the UAPI socket
     i=0
-    while [ "$i" -lt 30 ]; do
-        if ip link show "$IFACE" >/dev/null 2>&1; then
+    while [ "$i" -lt 50 ]; do
+        if ip link show "$IFACE" >/dev/null 2>&1 && [ -S "/var/run/wireguard/${IFACE}.sock" ]; then
             break
         fi
+        kill -0 "$wg_pid" 2>/dev/null || fail_up "wireguard-go exited during startup (is TUN supported by this kernel?)"
         i=$((i + 1))
-        sleep 0.1
+        sleep 0.1 2>/dev/null || sleep 1
     done
+    ip link show "$IFACE" >/dev/null 2>&1 || fail_up "Interface $IFACE failed to appear"
+    [ -S "/var/run/wireguard/${IFACE}.sock" ] || fail_up "wireguard-go control socket did not appear"
 
-    ip link show "$IFACE" >/dev/null 2>&1 || { echo "Interface $IFACE failed to appear" >&2; exit 1; }
-
-    # Configure WireGuard parameters via UAPI over stdin
-    {
-        printf "set=1\n"
-        printf "private_key=%s\n" "$priv_key"
-        [ -n "$listen_port" ] && printf "listen_port=%s\n" "$listen_port"
-        printf "replace_peers=true\n"
-        printf "public_key=%s\n" "$peer_pub"
-        [ -n "$peer_psk" ] && printf "preshared_key=%s\n" "$peer_psk"
-        if [ -n "$peer_endpoint" ]; then
-            ep_host="${peer_endpoint%:*}"
-            ep_port="${peer_endpoint##*:}"
-            ep_host=$(printf "%s" "$ep_host" | tr -d '[]')
-            resolved_host=$(resolve_host "$ep_host")
-            printf "endpoint=%s:%s\n" "$resolved_host" "$ep_port"
-        fi
-        [ -n "$peer_keepalive" ] && printf "persistent_keepalive_interval=%s\n" "$peer_keepalive"
-        printf "replace_allowed_ips=true\n"
-        if [ -n "$peer_allowed" ]; then
-            old_ifs="$IFS"
-            IFS=','
-            for cidr in $peer_allowed; do
-                cidr_clean=$(printf "%s" "$cidr" | tr -d ' ')
-                [ -n "$cidr_clean" ] && printf "allowed_ip=%s\n" "$cidr_clean"
-            done
-            IFS="$old_ifs"
-        fi
-        printf "\n"
-    } | "$WG_BIN" setconf "$IFACE" /dev/stdin 2>/dev/null || {
-        # Fallback if wireguard-go uses uapi directly via /var/run/wireguard/<iface>.sock
-        sock_path="/var/run/wireguard/${IFACE}.sock"
-        if [ -S "$sock_path" ] && command -v socat >/dev/null 2>&1; then
-            {
-                printf "set=1\n"
-                printf "private_key=%s\n" "$priv_key"
-                [ -n "$listen_port" ] && printf "listen_port=%s\n" "$listen_port"
-                printf "replace_peers=true\n"
-                printf "public_key=%s\n" "$peer_pub"
-                [ -n "$peer_psk" ] && printf "preshared_key=%s\n" "$peer_psk"
-                if [ -n "$peer_endpoint" ]; then
-                    ep_host="${peer_endpoint%:*}"
-                    ep_port="${peer_endpoint##*:}"
-                    ep_host=$(printf "%s" "$ep_host" | tr -d '[]')
-                    resolved_host=$(resolve_host "$ep_host")
-                    printf "endpoint=%s:%s\n" "$resolved_host" "$ep_port"
-                fi
-                [ -n "$peer_keepalive" ] && printf "persistent_keepalive_interval=%s\n" "$peer_keepalive"
-                printf "replace_allowed_ips=true\n"
-                if [ -n "$peer_allowed" ]; then
-                    old_ifs="$IFS"
-                    IFS=','
-                    for cidr in $peer_allowed; do
-                        cidr_clean=$(printf "%s" "$cidr" | tr -d ' ')
-                        [ -n "$cidr_clean" ] && printf "allowed_ip=%s\n" "$cidr_clean"
-                    done
-                    IFS="$old_ifs"
-                fi
-                printf "\n"
-            } | socat - "UNIX-CONNECT:$sock_path" >/dev/null
-        fi
+    # Keys, peers, endpoint, allowed IPs
+    conf_err_file="$STATE_DIR/${IFACE}.conferr"
+    endpoint_ips=$("$WG_CONF_BIN" "$IFACE" "$CONF_PATH" 2>"$conf_err_file") || {
+        conf_err=$(cat "$conf_err_file" 2>/dev/null)
+        rm -f "$conf_err_file"
+        fail_up "Applying config failed: $conf_err"
     }
+    rm -f "$conf_err_file"
+
+    # Remember the current default route before we add tunnel routes
+    default_line=$(ip route show default 2>/dev/null | head -n 1)
+    default_gw=$(printf "%s" "$default_line" | awk '{for (i = 1; i < NF; i++) if ($i == "via") {print $(i + 1); exit}}')
+    default_dev=$(printf "%s" "$default_line" | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
 
     # Assign IP addresses
     if [ -n "$addresses" ]; then
@@ -217,26 +166,50 @@ bring_up() {
         IFS=','
         for addr in $addresses; do
             addr_clean=$(printf "%s" "$addr" | tr -d ' ')
-            [ -n "$addr_clean" ] && ip addr add "$addr_clean" dev "$IFACE" 2>/dev/null || true
+            [ -z "$addr_clean" ] && continue
+            case "$addr_clean" in
+                */*) ;;
+                *:*) addr_clean="$addr_clean/128" ;;
+                *) addr_clean="$addr_clean/32" ;;
+            esac
+            ip addr add "$addr_clean" dev "$IFACE" 2>/dev/null || true
         done
         IFS="$old_ifs"
     fi
 
-    ip link set mtu "$mtu" up dev "$IFACE"
+    ip link set dev "$IFACE" mtu "$mtu" || fail_up "Could not set MTU $mtu on $IFACE"
+    ip link set dev "$IFACE" up || fail_up "Could not bring $IFACE up"
 
     # Add routes for AllowedIPs (split 0.0.0.0/0 into 0.0.0.0/1 + 128.0.0.0/1 to avoid clobbering default route)
     : > "$ADDED_ROUTES"
-    if [ -n "$peer_allowed" ]; then
+
+    # Keep the encrypted traffic to each endpoint on the real network, or it
+    # would be routed back into the tunnel.
+    if [ -n "$default_dev" ]; then
+        for ep_ip in $endpoint_ips; do
+            case "$ep_ip" in *:*) continue ;; esac
+            if [ -n "$default_gw" ]; then
+                ip route add "$ep_ip/32" via "$default_gw" dev "$default_dev" 2>/dev/null && printf "%s/32 dev %s\n" "$ep_ip" "$default_dev" >> "$ADDED_ROUTES" || true
+            else
+                ip route add "$ep_ip/32" dev "$default_dev" 2>/dev/null && printf "%s/32 dev %s\n" "$ep_ip" "$default_dev" >> "$ADDED_ROUTES" || true
+            fi
+        done
+    fi
+
+    if [ -n "$all_allowed" ]; then
         old_ifs="$IFS"
         IFS=','
-        for cidr in $peer_allowed; do
+        for cidr in $all_allowed; do
             cidr_clean=$(printf "%s" "$cidr" | tr -d ' ')
             [ -z "$cidr_clean" ] && continue
+            case "$cidr_clean" in
+                *:*) continue ;;  # IPv6 routes skipped: e-readers rarely have IPv6
+            esac
             if [ "$cidr_clean" = "0.0.0.0/0" ]; then
-                ip route add 0.0.0.0/1 dev "$IFACE" 2>/dev/null && printf "0.0.0.0/1\n" >> "$ADDED_ROUTES" || true
-                ip route add 128.0.0.0/1 dev "$IFACE" 2>/dev/null && printf "128.0.0.0/1\n" >> "$ADDED_ROUTES" || true
+                ip route add 0.0.0.0/1 dev "$IFACE" 2>/dev/null && printf "0.0.0.0/1 dev %s\n" "$IFACE" >> "$ADDED_ROUTES" || true
+                ip route add 128.0.0.0/1 dev "$IFACE" 2>/dev/null && printf "128.0.0.0/1 dev %s\n" "$IFACE" >> "$ADDED_ROUTES" || true
             else
-                ip route add "$cidr_clean" dev "$IFACE" 2>/dev/null && printf "%s\n" "$cidr_clean" >> "$ADDED_ROUTES" || true
+                ip route add "$cidr_clean" dev "$IFACE" 2>/dev/null && printf "%s dev %s\n" "$cidr_clean" "$IFACE" >> "$ADDED_ROUTES" || true
             fi
         done
         IFS="$old_ifs"
@@ -249,7 +222,8 @@ bring_up() {
 bring_down() {
     if [ -f "$ADDED_ROUTES" ]; then
         while IFS= read -r r || [ -n "$r" ]; do
-            [ -n "$r" ] && ip route del "$r" dev "$IFACE" 2>/dev/null || true
+            # Each line is "<cidr> dev <ifname>"; unquoted so it splits into args
+            [ -n "$r" ] && ip route del $r 2>/dev/null || true
         done < "$ADDED_ROUTES"
         rm -f "$ADDED_ROUTES"
     fi

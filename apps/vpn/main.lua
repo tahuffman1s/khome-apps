@@ -132,11 +132,13 @@ local function set_tunnel_state(ctx, enable)
 end
 
 function M.available(ctx)
-    local bin = io.open(ctx.dir .. "/bin/wireguard-go-arm", "r")
-    if not bin then
-        return false
+    for _, name in ipairs({ "wireguard-go-arm", "wgconf-arm" }) do
+        local bin = io.open(ctx.dir .. "/bin/" .. name, "r")
+        if not bin then
+            return false
+        end
+        bin:close()
     end
-    bin:close()
 
     if is_pocketbook() and not has_pb_su() then
         return false
