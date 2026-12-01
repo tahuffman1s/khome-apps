@@ -146,149 +146,202 @@ function M.available(ctx)
     return true
 end
 
+local function storage_dir()
+    local ok, Device = pcall(require, "device")
+    if ok and Device and Device.home_dir then
+        return Device.home_dir
+    end
+    if is_pocketbook() then
+        return "/mnt/ext1"
+    end
+    return "/mnt/us"
+end
+
 function M.open(ctx)
+    local _ = require("gettext")
+    local UIManager = require("ui/uimanager")
     local Kit = ctx.Kit
     local parser = ctx.require("config_parser")
 
-    local function render()
-        local active = get_tunnel_status(ctx)
-        local raw_conf = ctx.setting("wg_config") or ""
-        local summary = parser.parse_summary(raw_conf)
-        local iface = ctx.setting("iface") or "wg0"
+    local page
+    local active = get_tunnel_status(ctx)
 
-        local page = Kit.Page:new({
-            title = ctx.app.name or "VPN",
-            onBack = function()
-                Kit.pop()
-            end,
-        })
-
-        page:add(Kit.sectionHeader("Tunnel"))
-
-        page:add(Kit.toggleRow({
-            title = "WireGuard Tunnel (" .. iface .. ")",
-            subtitle = active and "Connected" or "Disconnected",
-            value = active,
-            onToggle = function(next_val)
-                if next_val then
-                    local valid, err = parser.validate(raw_conf)
-                    if not valid then
-                        Kit.error(
-                            "Invalid or missing WireGuard configuration: " .. tostring(err),
-                            "Paste a valid WireGuard configuration under Configuration before enabling the tunnel."
-                        )
-                        render()
-                        return
-                    end
-                    local ok_write, write_err = write_private_conf(raw_conf)
-                    if not ok_write then
-                        Kit.error(
-                            "Could not write private configuration: " .. tostring(write_err),
-                            "Verify private storage permissions and root access."
-                        )
-                        render()
-                        return
-                    end
-                end
-
-                local busy = Kit.busy(next_val and "Starting WireGuard..." or "Stopping WireGuard...")
-                local ok, out = set_tunnel_state(ctx, next_val)
-                if busy and busy.close then busy:close() end
-
-                if not ok then
-                    Kit.error(
-                        "Failed to " .. (next_val and "start" or "stop") .. " WireGuard: " .. tostring(out),
-                        "Check endpoint reachability, TUN support, and /mnt/secure/su or root privileges."
-                    )
-                else
-                    ctx.saveSetting("tunnel_enabled", next_val)
-                    Kit.message(next_val and "VPN connected" or "VPN disconnected")
-                end
-                render()
-            end,
-        }))
-
-        page:add(Kit.sectionHeader("Configuration"))
-
-        page:add(Kit.textRow({
-            title = "WireGuard Config (.conf)",
-            subtitle = summary.has_public_key and ("Endpoint: " .. (summary.endpoint ~= "" and summary.endpoint or "set")) or "Not configured",
-            value = raw_conf,
-            multiline = true,
-            placeholder = "[Interface]\nPrivateKey = ...\nAddress = 10.66.0.2/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = ...\nEndpoint = vpn.example.com:51820\nAllowedIPs = 0.0.0.0/0",
-            onSave = function(new_val)
-                local text = new_val or ""
-                if text ~= "" then
-                    local ok_val, val_err = parser.validate(text)
-                    if not ok_val then
-                        Kit.error(
-                            "Configuration check failed: " .. tostring(val_err),
-                            "Include both PrivateKey in [Interface] and PublicKey in [Peer]."
-                        )
-                        return
-                    end
-                end
-                ctx.saveSetting("wg_config", text)
-                if text ~= "" then
-                    local ok_w, w_err = write_private_conf(text)
-                    if not ok_w then
-                        Kit.error(
-                            "Saved in settings, but failed writing private config: " .. tostring(w_err),
-                            "Ensure private folder is writable before bringing up the tunnel."
-                        )
-                        return
-                    end
-                end
-                Kit.message("Configuration saved to private storage")
-                render()
-            end,
-        }))
-
-        page:add(Kit.textRow({
-            title = "Interface Name",
-            subtitle = "Default: wg0",
-            value = iface,
-            onSave = function(new_iface)
-                local cleaned = (new_iface or ""):match("^%s*(.-)%s*$")
-                if cleaned == "" or not cleaned:match("^[%w_-]+$") then
-                    Kit.error("Invalid interface name", "Use letters, numbers, hyphens, or underscores (e.g. wg0).")
-                    return
-                end
-                ctx.saveSetting("iface", cleaned)
-                Kit.message("Interface set to " .. cleaned)
-                render()
-            end,
-        }))
-
-        page:add(Kit.sectionHeader("Diagnostics & Storage"))
-
-        page:add(Kit.row({
-            title = "Private Storage Path",
-            subtitle = private_conf_path() .. " (never on FAT USB)",
-        }))
-
-        page:add(Kit.row({
-            title = "Reset Saved Config",
-            subtitle = "Disconnects tunnel and removes private config file",
-            onPress = function()
-                Kit.confirm(
-                    "Remove VPN configuration and disconnect?",
-                    function()
-                        set_tunnel_state(ctx, false)
-                        ctx.saveSetting("wg_config", "")
-                        ctx.saveSetting("tunnel_enabled", false)
-                        run_privileged("rm -f " .. shell_quote(private_conf_path()))
-                        Kit.message("VPN configuration cleared")
-                        render()
-                    end
-                )
-            end,
-        }))
-
-        Kit.push(page)
+    local function iface()
+        return ctx.setting("iface") or "wg0"
     end
 
-    render()
+    local function refresh()
+        active = get_tunnel_status(ctx)
+        if page then page:update() end
+    end
+
+    local function set_tunnel(enable)
+        local raw_conf = ctx.setting("wg_config") or ""
+        if enable then
+            local valid, err = parser.validate(raw_conf)
+            if not valid then
+                Kit.error(
+                    _("There is no usable WireGuard configuration") .. " (" .. tostring(err) .. ").",
+                    _("Tap Import configuration and pick your .conf file.")
+                )
+                refresh()
+                return
+            end
+            local ok_write, write_err = write_private_conf(raw_conf)
+            if not ok_write then
+                Kit.error(
+                    _("The configuration could not be written to private storage: ") .. tostring(write_err),
+                    _("Check that khome has root access.")
+                )
+                refresh()
+                return
+            end
+        end
+
+        local busy = Kit.busy(enable and _("Starting the VPN…") or _("Stopping the VPN…"))
+        local ok, out = set_tunnel_state(ctx, enable)
+        if busy and busy.close then busy:close() end
+
+        if not ok then
+            Kit.error(
+                (enable and _("The VPN did not start: ") or _("The VPN did not stop: ")) .. tostring(out),
+                _("Check Wi-Fi, the server address in your configuration, and that this device supports TUN.")
+            )
+        else
+            ctx.saveSetting("tunnel_enabled", enable)
+        end
+        refresh()
+    end
+
+    local function import_from(path)
+        local data = read_file(path)
+        if not data or data == "" then
+            Kit.error(_("That file could not be read."), _("Pick a WireGuard .conf file."))
+            return
+        end
+        local valid, err = parser.validate(data)
+        if not valid then
+            Kit.error(
+                _("That file is not a usable WireGuard configuration") .. " (" .. tostring(err) .. ").",
+                _("Pick the .conf file your VPN provider or server gave you.")
+            )
+            return
+        end
+        ctx.saveSetting("wg_config", data)
+        local ok_w, w_err = write_private_conf(data)
+        if not ok_w then
+            Kit.error(
+                _("The configuration was saved, but not to private storage: ") .. tostring(w_err),
+                _("Check that khome has root access.")
+            )
+        end
+        refresh()
+        Kit.confirm{
+            text = _("Configuration imported. The file holds your private key: delete the copy on the device's storage?"),
+            ok_text = _("Delete"),
+            cancel_text = _("Keep"),
+            on_ok = function()
+                os.remove(path)
+            end,
+        }
+    end
+
+    local function pick_config()
+        local PathChooser = require("ui/widget/pathchooser")
+        UIManager:show(PathChooser:new{
+            select_directory = false,
+            select_file = true,
+            path = storage_dir(),
+            file_filter = function(name)
+                return name:lower():match("%.conf$") ~= nil
+            end,
+            onConfirm = function(path)
+                import_from(path)
+            end,
+        })
+    end
+
+    page = Kit.Page:new{
+        title = ctx.app.name or "VPN",
+        rows = function()
+            local raw_conf = ctx.setting("wg_config") or ""
+            local summary = parser.parse_summary(raw_conf)
+            local configured = summary.has_private_key and summary.has_public_key
+            local rows = {}
+
+            table.insert(rows, Kit.sectionHeader(_("Tunnel")))
+            table.insert(rows, Kit.toggleRow{
+                title = _("VPN"),
+                subtitle = active and _("Connected") or _("Not connected"),
+                checked_func = function() return active end,
+                on_change = function(checked)
+                    set_tunnel(checked)
+                end,
+            })
+
+            table.insert(rows, Kit.sectionHeader(_("Configuration")))
+            table.insert(rows, Kit.row{
+                title = _("Import configuration"),
+                subtitle = _("Pick a WireGuard .conf file on the device's storage."),
+                chevron = true,
+                on_tap = pick_config,
+            })
+            if configured then
+                table.insert(rows, Kit.row{ title = _("Server"), value = summary.endpoint ~= "" and summary.endpoint or _("Not set") })
+                table.insert(rows, Kit.row{ title = _("Address"), value = summary.interface_address ~= "" and summary.interface_address or _("Not set") })
+                table.insert(rows, Kit.row{ title = _("DNS"), value = summary.dns ~= "" and summary.dns or _("Unchanged") })
+            else
+                table.insert(rows, Kit.textRow(_("No configuration yet. Copy your .conf file to the device's storage, then import it."), { role = "small" }))
+            end
+            table.insert(rows, Kit.row{
+                title = _("Interface name"),
+                value = iface(),
+                chevron = true,
+                on_tap = function()
+                    Kit.input{
+                        title = _("Interface name"),
+                        subtitle = _("Letters, numbers, - and _. Usually wg0."),
+                        text = iface(),
+                        on_done = function(text)
+                            local cleaned = (text or ""):match("^%s*(.-)%s*$")
+                            if cleaned == "" or not cleaned:match("^[%w_-]+$") or #cleaned > 15 then
+                                Kit.error(_("That interface name can't be used."), _("Use up to 15 letters, numbers, - or _, such as wg0."))
+                                return
+                            end
+                            if active then
+                                Kit.error(_("The VPN is on."), _("Turn it off before changing the interface name."))
+                                return
+                            end
+                            ctx.saveSetting("iface", cleaned)
+                            refresh()
+                        end,
+                    }
+                end,
+            })
+
+            if configured then
+                table.insert(rows, Kit.row{
+                    title = _("Remove configuration"),
+                    subtitle = _("Turns the VPN off and deletes the saved configuration."),
+                    on_tap = function()
+                        Kit.confirm{
+                            text = _("Turn the VPN off and delete its configuration?"),
+                            ok_text = _("Remove"),
+                            on_ok = function()
+                                set_tunnel_state(ctx, false)
+                                ctx.saveSetting("wg_config", "")
+                                ctx.saveSetting("tunnel_enabled", false)
+                                run_privileged("rm -f " .. shell_quote(private_conf_path()))
+                                refresh()
+                            end,
+                        }
+                    end,
+                })
+            end
+            return rows
+        end,
+    }
+    Kit.push(page)
 end
 
 return M
