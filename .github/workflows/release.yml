@@ -1,0 +1,31 @@
+name: release
+
+# Every change to an app publishes a new release with every app's zip and the index,
+# apps.json. khome reads the index of the latest release:
+#   https://github.com/<owner>/<repo>/releases/latest/download/apps.json
+on:
+  push:
+    branches: [main]
+    paths: ["apps/**", "tools/build.py", ".github/workflows/release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package the apps
+        run: python3 tools/build.py --repo "$GITHUB_REPOSITORY" --tag "r${GITHUB_RUN_NUMBER}" --name "${REPO_TITLE:-khome apps}"
+        env:
+          REPO_TITLE: ${{ vars.KHOME_REPO_TITLE }}
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "r${GITHUB_RUN_NUMBER}" dist/* \
+            --title "Apps, release ${GITHUB_RUN_NUMBER}" \
+            --notes "khome apps from ${GITHUB_SHA::7}. khome reads apps.json from the latest release." \
+            --latest

@@ -1,0 +1,10 @@
+{
+  "id": "sysinfo",
+  "name": "Device status",
+  "version": "1.0.0",
+  "description": "Battery, storage, memory, Wi-Fi and the rest, on one page.",
+  "author": "khome",
+  "icon": "icon.svg",
+  "devices": ["kindle", "pocketbook"],
+  "min_khome": "0.2.0"
+}
