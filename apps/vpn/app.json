@@ -1,0 +1,12 @@
+{
+  "id": "vpn",
+  "name": "VPN",
+  "version": "1.0.0",
+  "description": "WireGuard VPN tunnel manager using static wireguard-go",
+  "icon": "icon.svg",
+  "devices": [
+    "kindle",
+    "pocketbook"
+  ],
+  "min_khome": "0.3.0"
+}
