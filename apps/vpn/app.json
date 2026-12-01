@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "WireGuard VPN tunnel manager using static wireguard-go",
   "icon": "icon.svg",
+  "author": "Travis Huffman",
   "devices": [
     "kindle",
     "pocketbook"
