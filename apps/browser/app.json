@@ -1,0 +1,10 @@
+{
+  "id": "browser",
+  "name": "Browser",
+  "version": "1.0.0",
+  "description": "Read web pages as text: search, follow links, keep bookmarks and save books.",
+  "author": "khome",
+  "icon": "icon.svg",
+  "devices": ["kindle", "pocketbook"],
+  "min_khome": "0.2.0"
+}

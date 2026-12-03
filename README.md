@@ -88,6 +88,18 @@ Copy the app's folder to the device, into the `khome-apps` folder of KOReader's
 folder (`koreader/khome-apps/myapp/` on a Kindle's storage,
 `applications/koreader/khome-apps/myapp/` on a PocketBook's), and restart khome.
 
+### Tests
+
+`tools/tests/` holds the tests of the apps here. The Browser's:
+
+```sh
+luajit tools/tests/browser_html.lua                    # reading pages, addresses, forms, ad blocking
+KHOME=/path/to/khome sh tools/tests/browser_emu.sh     # the screens, in khome's emulator
+```
+
+The second serves `tools/tests/browser_site/` from this machine, walks through the app
+and writes a screenshot of every screen to `/tmp/browser-emu-out`.
+
 ## Making your own repository
 
 1. Click **Use this template** on GitHub (or copy `tools/` and `.github/`).
