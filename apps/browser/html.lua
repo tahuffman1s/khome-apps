@@ -8,11 +8,14 @@ forms of the page (a search box, say).
     page.blocks   { { kind = "heading" | "text" | "item" | "pre", text = , level = ,
                       links = { { text = , url = }, ... }, pure = true when (nearly) the whole
                       block is one link },
+                    { kind = "image", url = , alt = , w = , h = (as the page says, or nil),
+                      link = where a tap on it leads, or nil },   -- only with opts.images
                     { kind = "input", form = , field = , text = label },
                     { kind = "submit", form = , text = label }, ... }
     page.menu     the same, for what the page keeps in <nav> or before its <main>
 
-No scripts, no styles, no pictures. Plain Lua with no KOReader modules, so it can be
+No scripts and no styles. Html.rescue finds the text some script-built pages carry
+with them. Plain Lua with no KOReader modules, so it can be
 tested anywhere (tools/tests/browser_html.lua).
 --]]
 
@@ -221,6 +224,8 @@ function Html.fileName(url)
 end
 
 Html.SEARCH = "https://lite.duckduckgo.com/lite/?q=%s"
+-- For the full web view, which can show the ordinary search page.
+Html.SEARCH_FULL = "https://duckduckgo.com/?q=%s"
 
 --- What someone typed in the address box: an address, or words to search for.
 -- Returns the address to open and true when it is a search.
@@ -362,6 +367,14 @@ for name in ([[doubleclick.net googlesyndication.com googleadservices.com google
     AD_HOSTS[name] = true
 end
 
+--- The advertising companies' websites, as a list.
+function Html.adHosts()
+    local list = {}
+    for name in pairs(AD_HOSTS) do list[#list + 1] = name end
+    table.sort(list)
+    return list
+end
+
 --- Does this address belong to an advertising company?
 function Html.isAdUrl(url)
     local _s, host, path = parts(url or "")
@@ -457,11 +470,33 @@ local function labelFor(attrs)
     return label
 end
 
---- Parse a page. `opts.picture` is the word for a link that is only a picture.
+-- Where a picture really is: pages that load pictures late keep the address aside.
+local function imageSource(attrs)
+    local src = attrs["data-src"] or attrs["data-lazy-src"] or attrs["data-original"] or attrs.src
+    if not src or trim(src) == "" or src:find("^%s*data:") then
+        local set = attrs.srcset or attrs["data-srcset"]
+        src = set and set:match("^%s*(%S+)")
+        if src then src = src:gsub(",$", "") end
+    end
+    if not src or src:find("^%s*data:") then return nil end
+    return src
+end
+
+-- Icons, spacers and counters: pictures the page itself says are tiny.
+local function smallImage(attrs)
+    local w = tonumber((attrs.width or ""):match("^%s*(%d+)"))
+    local h = tonumber((attrs.height or ""):match("^%s*(%d+)"))
+    return (w and w < 48) or (h and h < 48) or false, w, h
+end
+
+--- Parse a page. `opts.picture` is the word for a link that is only a picture;
+-- `opts.images` puts the page's pictures in the blocks; `opts.block_ads` leaves adverts out.
 function Html.parse(html, base, opts)
     opts = opts or {}
     local picture = opts.picture or "Picture"
     local block_ads = opts.block_ads == true
+    local show_images = opts.images == true
+    local seen_images = {}
     local lower = html:lower()
     local len = #html
     local page = { title = nil, blocks = {}, menu = {}, base = base, ads = 0 }
@@ -509,7 +544,7 @@ function Html.parse(html, base, opts)
     local function linkPiece(final)
         if not link then return end
         local t = trim(table.concat(link.buf):gsub("%s+", " "))
-        if t == "" and final then
+        if t == "" and final and not link.pictured then
             t = trim(link.label or "")
             if t == "" and link.has_picture then t = picture end
             if t ~= "" then
@@ -683,7 +718,25 @@ function Html.parse(html, base, opts)
                     link = { url = url, buf = {}, label = attrs["aria-label"] or attrs.title }
                 end
             elseif name == "img" then
-                if link then
+                local shown = false
+                if show_images and not nav and not hidden(attrs) then
+                    local src = imageSource(attrs)
+                    local url = src and Html.resolve(page.base, src)
+                    local small, w, h = smallImage(attrs)
+                    if url and not small and not seen_images[url] and not url:find("%.svg$") and not url:find("%.svg%?")
+                            and not (block_ads and (Html.isAdUrl(url) or Html.isAd("img", attrs))) then
+                        seen_images[url] = true
+                        flush()
+                        local list = out()
+                        list[#list + 1] = {
+                            kind = "image", url = url, alt = trim((attrs.alt or ""):gsub("%s+", " ")),
+                            w = w, h = h, link = link and link.url or nil,
+                        }
+                        if link then link.pictured = true end
+                        shown = true
+                    end
+                end
+                if link and not shown then
                     link.has_picture = true
                     if attrs.alt and trim(attrs.alt) ~= "" then link.label = attrs.alt end
                 end
@@ -793,6 +846,94 @@ function Html.parse(html, base, opts)
         page.blocks, page.menu = page.menu, {}
     end
     return page
+end
+
+-- ----------------------------------------------------------------------------
+-- Pages built by a script
+--
+-- Scripts can't be run here. But a page that builds itself with one often carries its
+-- text along for search engines, as data: this digs it out.
+
+-- The value of the first "key": "..." in a piece of JSON, unescaped.
+local function jsonString(html, key)
+    local _s, e = html:find('"' .. key .. '"%s*:%s*"')
+    if not e then return nil end
+    local out, i, len = {}, e + 1, #html
+    while i <= len do
+        local j = html:find('[\\"]', i)
+        if not j then return nil end
+        if j > i then out[#out + 1] = html:sub(i, j - 1) end
+        if html:sub(j, j) == '"' then break end
+        local c = html:sub(j + 1, j + 1)
+        i = j + 2
+        if c == "n" or c == "r" then
+            out[#out + 1] = "\n"
+        elseif c == "t" then
+            out[#out + 1] = " "
+        elseif c == "u" then
+            local n = tonumber(html:sub(i, i + 3), 16)
+            i = i + 4
+            if n and n >= 0xD800 and n <= 0xDBFF and html:sub(i, i + 1) == "\\u" then
+                local low = tonumber(html:sub(i + 2, i + 5), 16)
+                if low and low >= 0xDC00 and low <= 0xDFFF then
+                    n = 0x10000 + (n - 0xD800) * 0x400 + (low - 0xDC00)
+                    i = i + 6
+                end
+            end
+            if n and not (n >= 0xD800 and n <= 0xDFFF) then out[#out + 1] = utf8char(n) end
+        else
+            out[#out + 1] = c
+        end
+    end
+    return table.concat(out)
+end
+
+-- Text that may hold tags and entities, as plain text.
+local function plain(s)
+    s = s:gsub("<br%s*/?>", "\n"):gsub("</p>", "\n"):gsub("<[^>]+>", "")
+    return trim(Html.decode(s):gsub("\194\160", " "):gsub("[ \t]+", " "))
+end
+
+--- The text a script-built page carries with it: { title = , blocks = } or nil.
+function Html.rescue(html)
+    local meta = {}
+    local lower = html:lower()
+    local pos = 1
+    while true do
+        local s, e = lower:find("<meta%s", pos)
+        if not s then break end
+        local attrs
+        attrs, pos = readAttrs(html, e)
+        local name = (attrs.property or attrs.name or ""):lower()
+        if name ~= "" and attrs.content and meta[name] == nil then meta[name] = attrs.content end
+    end
+    local title = jsonString(html, "headline") or meta["og:title"] or meta["twitter:title"]
+    local body = jsonString(html, "articleBody")
+    local summary = jsonString(html, "description") or meta["og:description"] or meta["description"]
+    local blocks = {}
+    if title and plain(title) ~= "" then
+        title = plain(title)
+        blocks[#blocks + 1] = { kind = "heading", level = 1, text = title, links = {} }
+    else
+        title = nil
+    end
+    local text = body and plain(body) or ""
+    if text == "" and summary then text = plain(summary) end
+    for para in (text .. "\n"):gmatch("(.-)\n") do
+        para = trim(para)
+        if para ~= "" then blocks[#blocks + 1] = { kind = "text", text = para, links = {} } end
+    end
+    if text == "" then return nil end
+    return { title = title, blocks = blocks }
+end
+
+--- How much text a list of blocks holds, in bytes.
+function Html.textSize(list)
+    local n = 0
+    for _i, b in ipairs(list) do
+        if b.text then n = n + #b.text end
+    end
+    return n
 end
 
 --- A page that is plain text: one block per paragraph.

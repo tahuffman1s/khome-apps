@@ -94,6 +94,7 @@ folder (`koreader/khome-apps/myapp/` on a Kindle's storage,
 
 ```sh
 luajit tools/tests/browser_html.lua                    # reading pages, addresses, forms, ad blocking
+luajit tools/tests/browser_engine.lua                  # the full web view: keyboard, switches, what it reports
 KHOME=/path/to/khome sh tools/tests/browser_emu.sh     # the screens, in khome's emulator
 ```
 

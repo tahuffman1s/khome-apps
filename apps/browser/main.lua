@@ -1,5 +1,9 @@
 --[[
-Browser: read web pages as text.
+Browser: the web on an e-reader.
+
+On a PocketBook, pages open in the full web view (engine.lua and web/: the firmware's
+web engine with a screen of our own, so pictures and scripts work). On a Kindle, or
+with "Show pages as text only" turned on, pages are read as text, as described here.
 
 The start page has the address box (an address, or words to search for), bookmarks and
 the pages opened lately. A web page is shown the way khome shows everything: pages to
@@ -13,6 +17,7 @@ Adverts are left out unless "Block ads" is turned off on the start page.
 A link to a file (a book, say) offers to save it in the Downloads folder.
 
 html.lua turns a page into blocks of text; net.lua fetches.
+The full web view keeps nothing a website gives it: sign-ins are gone when it closes.
 --]]
 
 local Device = require("device")
@@ -265,10 +270,17 @@ function App.open(ctx)
     local Kit = ctx.Kit
     local Html = ctx.require("html")
     local Net = ctx.require("net")
+    local Engine = ctx.require("engine")
     Net.resolve = Html.resolve
     local W = makeWidgets(Kit)
 
     local state = { start = nil }
+    local UIManager = require("ui/uimanager")
+    local has_engine = Engine.available(ctx.dir)
+    -- Is the full web view the one to use?
+    local function full()
+        return has_engine and ctx.setting("text_only") ~= true
+    end
     local load, showLinks -- defined below
 
     -- ------------------------------------------------------------------------
@@ -418,9 +430,112 @@ function App.open(ctx)
     end
 
     -- ------------------------------------------------------------------------
+    -- The full web view (a program of its own: see engine.lua)
+
+    local work_dir = require("datastorage"):getDataDir() .. "/khome-browser"
+
+    -- Take in what the web view did: pages opened, bookmarks, text size.
+    local function collect()
+        local events, seen = Engine.events(work_dir, ctx.setting("web_seen"))
+        if #events == 0 then return false end
+        local closed = false
+        for _i, ev in ipairs(events) do
+            local url = type(ev.url) == "string" and ev.url:match("^https?://") and ev.url or nil
+            local title = type(ev.title) == "string" and util.fixUtf8(ev.title, "?") or ""
+            if title == "" then title = url and Html.host(url) or _("Web page") end
+            if ev.t == "visit" and url then
+                remember(title, url)
+            elseif ev.t == "mark" and url then
+                addBookmark(title, url)
+            elseif ev.t == "unmark" and url then
+                removeBookmark(url)
+            elseif ev.t == "zoom" and type(ev.zoom) == "number" then
+                ctx.saveSetting("zoom", max(0.5, math.min(3, ev.zoom)))
+            elseif ev.t == "closed" then
+                closed = true
+            end
+        end
+        ctx.saveSetting("web_seen", seen)
+        if state.start and Kit.topPage() == state.start then state.start:update() end
+        return closed
+    end
+
+    -- While the web view is open, look now and then at what it has done.
+    local function watch()
+        if not state.start or not state.web_until then return end
+        if collect() or os.time() > state.web_until then
+            state.web_until = nil
+            return
+        end
+        UIManager:scheduleIn(3, watch)
+    end
+
+    -- Open `url` in the web view; with no `url`, the web view asks where to go.
+    local function openWeb(url)
+        local function go()
+            collect()
+            local marks = Engine.list({})
+            for _i, b in ipairs(bookmarks()) do marks[#marks + 1] = b.url end
+            local function px(role)
+                local ok, face = pcall(Kit.face, role)
+                return ok and face and tonumber(face.size) or Kit.fontSize(role)
+            end
+            local block = ctx.setting("block_ads") ~= false
+            local ok = Engine.start{
+                app_dir = ctx.dir,
+                work_dir = work_dir,
+                reader_dir = lfs.currentdir(),
+                ad_hosts = block and Html.adHosts() or nil,
+                config = {
+                    url = url or "",
+                    show = url and "" or "address",
+                    sid = tostring(os.time()),
+                    touch = Kit.touch_size(),
+                    pad = Kit.pad(),
+                    font_title = px("title"), font_body = px("body"), font_small = px("small"),
+                    zoom = tonumber(ctx.setting("zoom")) or 1.25,
+                    block_ads = block,
+                    bookmarks = marks,
+                    downloads = downloadsDir() or "",
+                    search = Html.SEARCH_FULL,
+                    user_agent = "Mozilla/5.0 (Linux; Android 9; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) "
+                        .. "Chrome/69.0.3497.128 Mobile Safari/537.36",
+                    keyboard = Engine.readerKeyboard() or Engine.list({}),
+                    words = {
+                        back = _("Back"), more = _("More"), browser = ctx.app.name, cancel = _("Cancel"),
+                        ok = _("OK"), go = _("Go"), done = _("Done"), next = _("Next"), previous = _("Previous"),
+                        go_to = _("Go to a website or search"),
+                        go_hint = _("Type an address, or words to look for."),
+                        loading = _("Opening the page…"),
+                        mark = _("Add to bookmarks"), unmark = _("Remove from bookmarks"),
+                        reload = _("Load the page again"),
+                        smaller = _("Smaller text"), bigger = _("Bigger text"),
+                        forward = _("Forward"), close = _("Close the browser"),
+                        type_here = _("Type here"),
+                        crashed = _("The page was too much for the browser and was closed. Try another page."),
+                        saving = _("Saving “%1” in the Downloads folder…"),
+                        saved = _("“%1” is saved in the Downloads folder."),
+                        not_saved = _("The file couldn't be saved. Check Wi-Fi and free space, then try again."),
+                    },
+                },
+            }
+            if not ok then
+                return Kit.error(_("The browser couldn't be started."),
+                    _("Turn on “Show pages as text only” on the Browser's first page, then try again."))
+            end
+            local watching = state.web_until ~= nil
+            state.web_until = os.time() + 4 * 3600
+            if not watching then UIManager:scheduleIn(3, watch) end
+        end
+        local ok, NetworkMgr = pcall(require, "ui/network/manager")
+        if not ok or NetworkMgr:isOnline() then go() else NetworkMgr:runWhenOnline(go) end
+    end
+
+    -- ------------------------------------------------------------------------
     -- A web page
 
     local function ask(text)
+        if full() then return openWeb() end
         Kit.input{
             title = _("Go to a website or search"),
             hint = _("An address, or words to look for"),
@@ -664,6 +779,7 @@ function App.open(ctx)
     -- Open `url` (sending `body` when a form posts). `into`: the page to show it in
     -- instead of a new one (loading again).
     load = function(url, body, into)
+        if full() and not body then return openWeb(url) end
         local function go()
             local busy = Kit.busy(_("Opening the page…"))
             local result, why, detail = Net.fetch(url, { body = body })
@@ -718,7 +834,11 @@ function App.open(ctx)
     local start
     start = Kit.Page:new{
         title = ctx.app.name,
-        on_close = function() state.start = nil end,
+        on_close = function()
+            state.start = nil
+            state.web_until = nil
+            UIManager:unschedule(watch)
+        end,
         rows = function(page)
             local rows = {
                 Kit.row{
@@ -769,12 +889,29 @@ function App.open(ctx)
                 checked_func = function() return ctx.setting("block_ads") ~= false end,
                 on_change = function(on) ctx.saveSetting("block_ads", on) end,
             })
-            table.insert(rows, Kit.textRow(
-                _("Pages are shown as text: no pictures, and no signing in to websites."), { role = "small" }))
+            if has_engine then
+                table.insert(rows, Kit.toggleRow{
+                    title = _("Show pages as text only"),
+                    subtitle = _("Quicker and easier on the battery, but no pictures, and some websites won't work."),
+                    checked_func = function() return ctx.setting("text_only") == true end,
+                    on_change = function(on)
+                        ctx.saveSetting("text_only", on)
+                        page:update()
+                    end,
+                })
+            end
+            if full() then
+                table.insert(rows, Kit.textRow(
+                    _("Websites forget you when the browser closes: sign in again next time."), { role = "small" }))
+            else
+                table.insert(rows, Kit.textRow(
+                    _("Pages are shown as text: no pictures, and no signing in to websites."), { role = "small" }))
+            end
             return rows
         end,
     }
     state.start = start
+    if has_engine then pcall(collect) end
     Kit.push(start)
 end
 
