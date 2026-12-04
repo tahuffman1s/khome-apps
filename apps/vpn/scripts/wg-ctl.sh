@@ -16,6 +16,11 @@
 # (metric 0). While the tunnel is up its routes win; if wireguard-go dies its
 # routes vanish with the interface and the reject routes block the internet.
 # The local network and the VPN server's host route stay reachable.
+#
+# Firewall: a Kindle does have iptables, and its rules only let traffic in on
+# the interfaces Amazon knows (INPUT policy DROP, accept on wlan0/ppp0). The
+# tunnel's interface gets its own accept rules while it is up, or every reply
+# coming back through the VPN is dropped and the internet looks unreachable.
 set -eu
 
 ACTION="${1:-status}"
@@ -142,6 +147,33 @@ endpoint_routes_ok() {
         route -n 2>/dev/null | awk -v ip="$ep_ip" '$1 == ip && $3 == "255.255.255.255" {found = 1} END {exit !found}' || return 1
     done
     return 0
+}
+
+find_iptables() {
+    for ipt in "$(command -v iptables 2>/dev/null || true)" /usr/sbin/iptables /sbin/iptables; do
+        [ -n "$ipt" ] && [ -x "$ipt" ] && { printf "%s" "$ipt"; return 0; }
+    done
+    return 1
+}
+
+# Delete every copy of our two rules (a crashed run may have left some).
+fw_close() {
+    ipt=$(find_iptables) || return 0
+    n=0
+    while [ "$n" -lt 5 ] && "$ipt" -D INPUT -i "$IFACE" -j ACCEPT 2>/dev/null; do n=$((n + 1)); done
+    n=0
+    while [ "$n" -lt 5 ] && "$ipt" -D OUTPUT -o "$IFACE" -j ACCEPT 2>/dev/null; do n=$((n + 1)); done
+    return 0
+}
+
+fw_open() {
+    ipt=$(find_iptables) || { step "firewall: no iptables here, nothing to open"; return 0; }
+    fw_close
+    if "$ipt" -I INPUT -i "$IFACE" -j ACCEPT 2>/dev/null && "$ipt" -I OUTPUT -o "$IFACE" -j ACCEPT 2>/dev/null; then
+        step "firewall: $IFACE allowed in and out"
+    else
+        step "firewall: could not add rules for $IFACE (replies through the VPN may be dropped)"
+    fi
 }
 
 ks_on() {
@@ -340,12 +372,32 @@ bring_up() {
     # The server's name is resolved here, before the kill switch could block DNS.
     step "applying keys and peers (resolves the server name)"
     conf_err_file="$STATE_DIR/${IFACE}.conferr"
-    endpoint_ips=$("$WG_CONF_BIN" "$IFACE" "$CONF_PATH" 2>"$conf_err_file") || {
+    apply_conf="$CONF_PATH"
+    recover_conf="$STATE_DIR/${IFACE}.recover.conf"
+    # A restart by the watchdog happens under the kill switch, with the VPN's
+    # DNS server out of reach: the server's name can't be resolved then. Use
+    # the address found at the first start instead.
+    if [ "$RECOVER" = "1" ] && [ -s "$ENDPOINTS_FILE" ] \
+        && [ "$(wc -l < "$ENDPOINTS_FILE")" -eq 1 ] \
+        && [ "$(grep -c '^[[:space:]]*Endpoint[[:space:]]*=' "$CONF_PATH")" -eq 1 ]; then
+        saved_ip=$(cat "$ENDPOINTS_FILE")
+        case "$saved_ip" in
+            *[!0-9.]*|"") ;;
+            *)
+                if (umask 077; sed "s/^\([[:space:]]*Endpoint[[:space:]]*=[[:space:]]*\)[^:]*\(:[0-9]*[[:space:]]*\)\$/\1$saved_ip\2/" \
+                    "$CONF_PATH" > "$recover_conf"); then
+                    apply_conf="$recover_conf"
+                    step "using the server address from the last start: $saved_ip"
+                fi
+                ;;
+        esac
+    fi
+    endpoint_ips=$("$WG_CONF_BIN" "$IFACE" "$apply_conf" 2>"$conf_err_file") || {
         conf_err=$(cat "$conf_err_file" 2>/dev/null)
-        rm -f "$conf_err_file"
+        rm -f "$conf_err_file" "$recover_conf"
         fail_up "Applying config failed: $conf_err"
     }
-    rm -f "$conf_err_file"
+    rm -f "$conf_err_file" "$recover_conf"
     printf "%s\n" $endpoint_ips > "$ENDPOINTS_FILE"
 
     step "config applied; server: $(echo $endpoint_ips)"
@@ -370,6 +422,8 @@ bring_up() {
     esac
     ifconfig "$IFACE" "$v4_ip" netmask "$(cidr_mask "$v4_bits")" mtu "$mtu" up \
         || fail_up "Could not set address $v4_addr on $IFACE"
+
+    fw_open
 
     : > "$ADDED_ROUTES"
     step "adding routes (default: $(default_route))"
@@ -418,7 +472,11 @@ bring_up() {
     printf "%s\n" "$KILLSWITCH" > "$WANT_FILE"
     : > "$READY_FILE"
     if ! watchdog_alive; then
-        setsid /bin/sh "$0" watch "$WG_BIN" "$CONF_PATH" "$PRIV_DIR" "$IFACE" "$KILLSWITCH" \
+        # Not every BusyBox has setsid; without it the watchdog ignores the
+        # hangup it would get when khome's shell goes away.
+        detach="setsid"
+        command -v setsid >/dev/null 2>&1 || detach=""
+        $detach /bin/sh "$0" watch "$WG_BIN" "$CONF_PATH" "$PRIV_DIR" "$IFACE" "$KILLSWITCH" \
             </dev/null >/dev/null 2>&1 &
     fi
     step "up"
@@ -437,6 +495,7 @@ bring_down() {
 
     stop_tunnel
     ks_off
+    fw_close
     restore_dns
     rm -f "$ENDPOINTS_FILE"
     echo "DOWN"
@@ -448,6 +507,7 @@ watch_loop() {
     # in the background and `wait`, so `down` stops the watchdog at once.
     sleep_pid=""
     trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null; exit 0' TERM INT
+    trap '' HUP
     fails=0
     while [ -f "$WANT_FILE" ]; do
         wait_s=$WATCH_INTERVAL
