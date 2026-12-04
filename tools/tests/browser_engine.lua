@@ -67,6 +67,14 @@ local launcher = Engine.launcher("/r", "/apps/it's", "/w")
 assert(launcher:find("'/apps/it'\\''s/web/host.lua'", 1, true), "paths are quoted: " .. launcher)
 count = count + 1
 
+-- The firmware and the web view can't follow a path that starts at the reader's folder
+-- (on a PocketBook the web view never opened: "./khome-browser/view.app" wasn't found,
+-- and "file://./khome-browser/config.json" isn't an address).
+eq(Engine.absolute("./khome-browser", "/mnt/ext1/applications/koreader"), "/mnt/ext1/applications/koreader/khome-browser", "from the reader's folder")
+eq(Engine.absolute("khome-apps/browser", "/r/"), "/r/khome-apps/browser", "without the dot")
+eq(Engine.absolute(".", "/r"), "/r", "the folder itself")
+eq(Engine.absolute("/tmp/w", "/r"), "/tmp/w", "a whole path is left alone")
+
 -- What the web view reports
 local dir = os.tmpname()
 os.remove(dir)

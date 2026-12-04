@@ -199,6 +199,16 @@ function Engine.launcher(reader_dir, app_dir, work_dir)
     }, "\n")
 end
 
+--- A path from the root. The reader's own paths start at its folder ("./khome-apps/…"
+--- on a PocketBook); the firmware, which is asked to start the web view, and the web
+--- view, which reads its settings by address, are somewhere else and can't follow those.
+function Engine.absolute(path, base)
+    if path:sub(1, 1) == "/" then return path end
+    path = path:gsub("^%./", "")
+    if path == "." or path == "" then return base end
+    return (base:gsub("/+$", "")) .. "/" .. path
+end
+
 local function write(path, text)
     local f = io.open(path, "w")
     if not f then return false end
@@ -213,6 +223,9 @@ ad_hosts. Returns true, or nil and what went wrong ("storage", "start").
 --]]
 function Engine.start(o)
     local lfs = require("libs/libkoreader-lfs")
+    o.reader_dir = Engine.absolute(o.reader_dir, lfs.currentdir())
+    o.work_dir = Engine.absolute(o.work_dir, o.reader_dir)
+    o.app_dir = Engine.absolute(o.app_dir, o.reader_dir)
     if lfs.attributes(o.work_dir, "mode") ~= "directory" then lfs.mkdir(o.work_dir) end
     local app = o.work_dir .. "/view.app"
     o.config.events = o.work_dir .. "/events.txt"
