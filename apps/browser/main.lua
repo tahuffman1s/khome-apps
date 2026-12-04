@@ -16,6 +16,9 @@ out, nothing is remembered between pages). Search boxes and other simple forms w
 Adverts are left out unless "Block ads" is turned off on the start page.
 A link to a file (a book, say) offers to save it in the Downloads folder.
 
+Opened with an address (`ctx.args.url`, which khome's Store hands over for a website
+added there), the browser goes straight to it; Back from it is the start page.
+
 html.lua turns a page into blocks of text; net.lua fetches.
 The full web view keeps nothing a website gives it: sign-ins are gone when it closes.
 --]]
@@ -913,6 +916,9 @@ function App.open(ctx)
     state.start = start
     if has_engine then pcall(collect) end
     Kit.push(start)
+    -- Opened at a website (khome's Store does this for the websites added there).
+    local first = type(ctx.args) == "table" and ctx.args.url or nil
+    if type(first) == "string" and first:match("^https?://[^%s]+$") then load(first) end
 end
 
 return App

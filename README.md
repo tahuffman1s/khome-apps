@@ -74,6 +74,7 @@ What `ctx` holds:
 | `ctx.Kit` | khome's UI kit: `Page`, `row`, `toggleRow`, `choiceRow`, `textRow`, `sectionHeader`, `push`, `pop`, `message`, `error`, `confirm`, `input`, `busy`, … (see `plugins/khomeui.koplugin/khomekit.lua` in khome) |
 | `ctx.setting(name)`, `ctx.saveSetting(name, value)` | the app's own settings |
 | `ctx.require(name)` | another `.lua` file of the app's folder |
+| `ctx.args` | what the app was opened with, or nil (khome's Store opens the Browser with `{ url = "https://…" }`) |
 
 An app runs inside khome, which runs inside KOReader: every KOReader and khome module
 can be required. Follow khome's rules for the screen (plain words, big touch targets, no

@@ -153,4 +153,41 @@ shot("browser_13_start_with_history")
 local history = G_reader_settings:readSetting("khome_app_browser").history
 assert(history and #history == 3, "pages opened are remembered, once each")
 assert(history[1].title == "Search results", "newest first, got " .. history[1].title)
+
+-- A website added to khome's Store opens here, at its address
+H.tapBack()
+wait(0.5)
+assert(Kit.topPage() == nil, "Back from the start page should leave the Browser")
+local ok_store, Store = pcall(require, "khomeui_store")
+if ok_store and Store.openSite and Store.sitesOf(shell) then
+    local Sites = Store.sitesOf(shell)
+    G_reader_settings:delSetting("khome_store_sites")
+    assert(Sites.add(site .. "/index.html", "The Sea Library"))
+    shell:showTab("store")
+    shell:updateTab("store")
+    wait(0.5)
+    shot("browser_14_store")
+    local found = H.find(shell, function(w)
+        return type(w.spec) == "table" and w.dimen and w.spec.title == "The Sea Library"
+    end)
+    tap(H.centre(assert(found[1], "the website should be on the Store tab")))
+    wait(1.5)
+    assert(title() == "Whales & the sea", "the website should open in the Browser, got " .. tostring(title()))
+    shot("browser_15_from_store")
+    H.tapBack()
+    wait(0.5)
+    assert(Kit.topPage() and Kit.topPage().title == app.name, "Back should be the Browser's start page")
+    H.tapBack()
+    wait(0.5)
+    assert(Kit.topPage() == nil and shell:currentTab().id == "store", "and Back again, the Store")
+    G_reader_settings:delSetting("khome_store_sites")
+else
+    print("browser_emu: this khome has no websites on its Store tab; that step was skipped")
+end
+-- Opened with an address that isn't a website's: the start page, nothing more
+assert(KApps.open(app, shell, { url = "file:///etc/passwd" }), "the app should open")
+wait(0.8)
+assert(Kit.topPage().title == app.name, "an address that isn't a website's is ignored")
+H.tapBack()
+wait(0.5)
 print("browser_emu: all steps passed")
