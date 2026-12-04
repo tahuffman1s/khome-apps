@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/" version="2.0">
+<channel>
+  <title><![CDATA[The Harbour Gazette]]></title>
+  <link>http://127.0.0.1/</link>
+  <description>News of the harbour &amp; the sea</description>
+  <image><title>Not the feed's name</title><url>http://127.0.0.1/logo.png</url></image>
+  <item>
+    <title><![CDATA[Lighthouse keeper retires after forty years & a storm]]></title>
+    <link>http://127.0.0.1:8139/articles/lighthouse.html</link>
+    <guid isPermaLink="false">gazette-1001</guid>
+    <pubDate>Thu, 03 Dec 2026 18:15:00 GMT</pubDate>
+    <dc:creator><![CDATA[Ada Moor]]></dc:creator>
+    <media:title>A picture's caption</media:title>
+    <description><![CDATA[The light at Gull Point has a new keeper.]]></description>
+    <content:encoded><![CDATA[<figure><img src="x.jpg"/><figcaption>The lamp room</figcaption></figure>
+<p>After forty years of climbing the same <b>one hundred and twelve</b> steps, the keeper of the light at Gull Point has handed over the keys. &ldquo;The sea doesn&rsquo;t retire,&rdquo; she said, &ldquo;but I do.&rdquo;</p>
+<p>The lighthouse was built in 1871 and has been lit every night since. The harbour board says the new keeper starts on Monday. She will live in the cottage at the foot of the tower, as every keeper has. The lamp itself was replaced in 1998, when the old oil mechanism finally gave out after a winter of storms; the lens is the original, ground in Paris and shipped in forty crates. Visitors may still climb the tower on Sundays, weather allowing, and sign the book that the first keeper began.</p>
+<ul><li>Built: 1871</li><li>Height: 31&nbsp;m</li></ul>
+<script>track("read")</script>
+<p>Her last entry in the log reads: <i>Wind north-west, light. All well.</i></p>]]></content:encoded>
+  </item>
+  <item>
+    <title>Ferry timetable changes for winter</title>
+    <link>http://127.0.0.1:8139/articles/ferry.html</link>
+    <guid>http://127.0.0.1:8139/articles/ferry.html</guid>
+    <pubDate>Wed, 02 Dec 2026 07:00:00 +0100</pubDate>
+    <description>The last boat now leaves at five &amp;mdash; an hour earlier than in summer.</description>
+  </item>
+  <item>
+    <title>Seal pups counted on the north shore</title>
+    <guid isPermaLink="false">gazette-0999</guid>
+    <pubDate>Tue, 01 Dec 2026 09:30:00 GMT</pubDate>
+  </item>
+</channel>
+</rss>

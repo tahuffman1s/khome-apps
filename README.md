@@ -113,6 +113,16 @@ KHOME=/path/to/khome sh tools/tests/weather_emu.sh     # the screens, in khome's
 The last serves a made-up forecast from this machine in place of the weather service,
 and writes its screenshots to `/tmp/weather-emu-out`.
 
+The News':
+
+```sh
+luajit tools/tests/news_feed.lua                       # reading feeds, dates, addresses, an article's text
+KHOME=/path/to/khome sh tools/tests/news_emu.sh        # the screens, in khome's emulator
+```
+
+The last serves `tools/tests/news_site/` from this machine and writes its screenshots
+to `/tmp/news-emu-out`.
+
 ## Making your own repository
 
 1. Click **Use this template** on GitHub (or copy `tools/` and `.github/`).

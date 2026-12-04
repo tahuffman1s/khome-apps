@@ -1,0 +1,10 @@
+{
+  "id": "news",
+  "name": "News",
+  "version": "1.0.0",
+  "description": "Headlines and articles from the websites you choose, kept on the device to read without Wi-Fi.",
+  "author": "khome",
+  "icon": "icon.svg",
+  "devices": ["kindle", "pocketbook"],
+  "min_khome": "0.2.0"
+}
