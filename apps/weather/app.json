@@ -1,0 +1,10 @@
+{
+  "id": "weather",
+  "name": "Weather",
+  "version": "1.0.0",
+  "description": "The weather where you are: now, the hours ahead and the week, for any place you choose.",
+  "author": "khome",
+  "icon": "icon.svg",
+  "devices": ["kindle", "pocketbook"],
+  "min_khome": "0.2.0"
+}

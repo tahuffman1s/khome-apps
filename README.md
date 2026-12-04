@@ -103,6 +103,16 @@ KHOME=/path/to/khome sh tools/tests/browser_emu.sh     # the screens, in khome's
 The last serves `tools/tests/browser_site/` from this machine, walks through the app
 and writes a screenshot of every screen to `/tmp/browser-emu-out`.
 
+The Weather's:
+
+```sh
+luajit tools/tests/weather_forecast.lua                # reading forecasts, units, times, pictures
+KHOME=/path/to/khome sh tools/tests/weather_emu.sh     # the screens, in khome's emulator
+```
+
+The last serves a made-up forecast from this machine in place of the weather service,
+and writes its screenshots to `/tmp/weather-emu-out`.
+
 ## Making your own repository
 
 1. Click **Use this template** on GitHub (or copy `tools/` and `.github/`).
