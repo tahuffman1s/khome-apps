@@ -96,10 +96,11 @@ folder (`koreader/khome-apps/myapp/` on a Kindle's storage,
 ```sh
 luajit tools/tests/browser_html.lua                    # reading pages, addresses, forms, ad blocking
 luajit tools/tests/browser_engine.lua                  # the full web view: keyboard, switches, what it reports
+luajit tools/tests/browser_kindle.lua                  # the full web view on a Kindle: talking to the engine, starting it
 KHOME=/path/to/khome sh tools/tests/browser_emu.sh     # the screens, in khome's emulator
 ```
 
-The second serves `tools/tests/browser_site/` from this machine, walks through the app
+The last serves `tools/tests/browser_site/` from this machine, walks through the app
 and writes a screenshot of every screen to `/tmp/browser-emu-out`.
 
 ## Making your own repository

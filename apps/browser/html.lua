@@ -229,7 +229,7 @@ Html.SEARCH_FULL = "https://duckduckgo.com/?q=%s"
 
 --- What someone typed in the address box: an address, or words to search for.
 -- Returns the address to open and true when it is a search.
-function Html.fromInput(text)
+function Html.fromInput(text, search)
     text = trim(text or "")
     if text == "" then return nil end
     if text:match("^https?://[^%s]+$") then return Html.resolve(nil, text), false end
@@ -242,7 +242,7 @@ function Html.fromInput(text)
             return Html.resolve(nil, scheme .. text), false
         end
     end
-    return string.format(Html.SEARCH, escapeValue(text)), true
+    return string.format(search or Html.SEARCH, escapeValue(text)), true
 end
 
 -- ----------------------------------------------------------------------------

@@ -2,8 +2,10 @@
 Browser: the web on an e-reader.
 
 On a PocketBook, pages open in the full web view (engine.lua and web/: the firmware's
-web engine with a screen of our own, so pictures and scripts work). On a Kindle, or
-with "Show pages as text only" turned on, pages are read as text, as described here.
+web engine with a screen of our own, so pictures and scripts work). A Kindle whose
+firmware has a web engine (5.16.4 and later) gets the same (kindle.lua: the engine runs
+under khome's own bars). On an older Kindle, or with "Show pages as text only" turned
+on, pages are read as text, as described here.
 
 The start page has the address box (an address, or words to search for), bookmarks and
 the pages opened lately. A web page is shown the way khome shows everything: pages to
@@ -274,12 +276,17 @@ function App.open(ctx)
     local Html = ctx.require("html")
     local Net = ctx.require("net")
     local Engine = ctx.require("engine")
+    local Kindle = ctx.require("kindle")
     Net.resolve = Html.resolve
     local W = makeWidgets(Kit)
 
     local state = { start = nil }
     local UIManager = require("ui/uimanager")
-    local has_engine = Engine.available(ctx.dir)
+    -- The full web view: a program of its own on a PocketBook, a screen of khome's
+    -- around the firmware's engine on a Kindle.
+    local on_kindle = not Engine.available(ctx.dir) and Kindle.available(ctx.dir)
+    local has_engine = on_kindle or Engine.available(ctx.dir)
+    if on_kindle then pcall(Kindle.stop) end -- one left behind by a khome that stopped suddenly
     -- Is the full web view the one to use?
     local function full()
         return has_engine and ctx.setting("text_only") ~= true
@@ -433,7 +440,7 @@ function App.open(ctx)
     end
 
     -- ------------------------------------------------------------------------
-    -- The full web view (a program of its own: see engine.lua)
+    -- The full web view (engine.lua on a PocketBook, kindle.lua on a Kindle)
 
     local work_dir = require("datastorage"):getDataDir() .. "/khome-browser"
 
@@ -473,9 +480,68 @@ function App.open(ctx)
         UIManager:scheduleIn(3, watch)
     end
 
+    -- What the full web view's buttons say, in the reader's language.
+    local function words()
+        return {
+            back = _("Back"), more = _("More"), browser = ctx.app.name, cancel = _("Cancel"),
+            ok = _("OK"), go = _("Go"), done = _("Done"), next = _("Next"), previous = _("Previous"),
+            go_to = _("Go to a website or search"),
+            go_hint = _("Type an address, or words to look for."),
+            loading = _("Opening the page…"),
+            mark = _("Add to bookmarks"), unmark = _("Remove from bookmarks"),
+            reload = _("Load the page again"),
+            smaller = _("Smaller text"), bigger = _("Bigger text"),
+            forward = _("Forward"), close = _("Close the browser"),
+            type_here = _("Type here"),
+            crashed = _("The page was too much for the browser and was closed. Try another page."),
+            saving = _("Saving “%1” in the Downloads folder…"),
+            saved = _("“%1” is saved in the Downloads folder."),
+            not_saved = _("The file couldn't be saved. Check Wi-Fi and free space, then try again."),
+        }
+    end
+
+    local USER_AGENT = "Mozilla/5.0 (Linux; Android 9; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) "
+
+    -- On a Kindle the web view is a screen inside khome: it tells us what happens
+    -- as it happens.
+    local function openKindle(url)
+        local block = ctx.setting("block_ads") ~= false
+        local said = words()
+        said.starting = _("Starting the browser…")
+        local view = Kindle.open{
+            app_dir = ctx.dir,
+            Kit = Kit,
+            url = url or "",
+            zoom = tonumber(ctx.setting("zoom")) or 1.25,
+            block_ads = block,
+            ad_hosts = block and Html.adHosts() or nil,
+            user_agent = USER_AGENT .. "Chrome/75.0.3770.143 Mobile Safari/537.36",
+            words = said,
+            from_input = function(text) return (Html.fromInput(text, Html.SEARCH_FULL)) end,
+            is_marked = function(u) return bookmarkIndex(u) ~= nil end,
+            on_mark = function(title, u) addBookmark(util.fixUtf8(title, "?"), u) end,
+            on_unmark = function(u) removeBookmark(u) end,
+            on_visit = function(title, u)
+                title = util.fixUtf8(title or "", "?")
+                if title == "" then title = Html.host(u) or _("Web page") end
+                remember(title, u)
+            end,
+            on_zoom = function(zoom) ctx.saveSetting("zoom", zoom) end,
+            on_file = function(u) offerFile(u) end,
+            on_closed = function()
+                if state.start and Kit.topPage() == state.start then state.start:update() end
+            end,
+        }
+        if not view then
+            Kit.error(_("The browser couldn't be started."),
+                _("Turn on “Show pages as text only” on the Browser's first page, then try again."))
+        end
+    end
+
     -- Open `url` in the web view; with no `url`, the web view asks where to go.
     local function openWeb(url)
         local function go()
+            if on_kindle then return openKindle(url) end
             collect()
             local marks = Engine.list({})
             for _i, b in ipairs(bookmarks()) do marks[#marks + 1] = b.url end
@@ -501,25 +567,9 @@ function App.open(ctx)
                     bookmarks = marks,
                     downloads = downloadsDir() or "",
                     search = Html.SEARCH_FULL,
-                    user_agent = "Mozilla/5.0 (Linux; Android 9; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) "
-                        .. "Chrome/69.0.3497.128 Mobile Safari/537.36",
+                    user_agent = USER_AGENT .. "Chrome/69.0.3497.128 Mobile Safari/537.36",
                     keyboard = Engine.readerKeyboard() or Engine.list({}),
-                    words = {
-                        back = _("Back"), more = _("More"), browser = ctx.app.name, cancel = _("Cancel"),
-                        ok = _("OK"), go = _("Go"), done = _("Done"), next = _("Next"), previous = _("Previous"),
-                        go_to = _("Go to a website or search"),
-                        go_hint = _("Type an address, or words to look for."),
-                        loading = _("Opening the page…"),
-                        mark = _("Add to bookmarks"), unmark = _("Remove from bookmarks"),
-                        reload = _("Load the page again"),
-                        smaller = _("Smaller text"), bigger = _("Bigger text"),
-                        forward = _("Forward"), close = _("Close the browser"),
-                        type_here = _("Type here"),
-                        crashed = _("The page was too much for the browser and was closed. Try another page."),
-                        saving = _("Saving “%1” in the Downloads folder…"),
-                        saved = _("“%1” is saved in the Downloads folder."),
-                        not_saved = _("The file couldn't be saved. Check Wi-Fi and free space, then try again."),
-                    },
+                    words = words(),
                 },
             }
             if not ok then
@@ -538,14 +588,16 @@ function App.open(ctx)
     -- A web page
 
     local function ask(text)
-        if full() then return openWeb() end
+        -- A PocketBook's web view asks for the address itself. On a Kindle it is asked
+        -- for here, before the engine is started (which takes a while).
+        if full() and not on_kindle then return openWeb() end
         Kit.input{
             title = _("Go to a website or search"),
             hint = _("An address, or words to look for"),
             text = text,
             ok_text = _("Go"),
             on_done = function(typed)
-                local url = Html.fromInput(typed)
+                local url = Html.fromInput(typed, full() and Html.SEARCH_FULL or nil)
                 if url then load(url) end
             end,
         }
